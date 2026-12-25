@@ -39,7 +39,11 @@
 ## 一键安装
 
 ```bash
+<<<<<<< HEAD
 bash <(curl -Ls https://github.com/mi1314cat/sb-panel/raw/refs/heads/main/install.sh)
+=======
+bash <(curl -Ls https://github.com/mi1314cat/sing-box-core/raw/refs/heads/main/install.sh)
+>>>>>>> 18bb6a34ea3aeceb944f71b4ad7ae72bba550a16
 ```
 
 执行后：获取项目 → 初始化 → 自动进入中文管理面板。面板首页显示服务状态 / 版本 / 节点数，

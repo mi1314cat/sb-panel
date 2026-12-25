@@ -1,4 +1,8 @@
+<<<<<<< HEAD
 # Agent Guide — SB / sb-panel
+=======
+# Agent Guide — SB / sing-box-core
+>>>>>>> 18bb6a34ea3aeceb944f71b4ad7ae72bba550a16
 
 ## 项目定位
 SB-Panel：个人 sing-box 服务端/客户端管理面板。单内核 + 单 systemd 服务 + 配置目录多文件合并。

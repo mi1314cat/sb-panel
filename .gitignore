@@ -1,17 +1,39 @@
+<<<<<<< HEAD
+=======
+# DSH / runtime
+>>>>>>> 18bb6a34ea3aeceb944f71b4ad7ae72bba550a16
 .dsh/
 *.log
 _runs/
 _tmp/
 sessions/
+<<<<<<< HEAD
+=======
+
+# Sensitive
+>>>>>>> 18bb6a34ea3aeceb944f71b4ad7ae72bba550a16
 .env*
 *.key
 *.pem
 credentials*
 *token*
 id_rsa
+<<<<<<< HEAD
 __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+=======
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test artifacts
+>>>>>>> 18bb6a34ea3aeceb944f71b4ad7ae72bba550a16
 tmp-ops/
 runs/
