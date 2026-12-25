@@ -1,0 +1,17 @@
+.dsh/
+*.log
+_runs/
+_tmp/
+sessions/
+.env*
+*.key
+*.pem
+credentials*
+*token*
+id_rsa
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+tmp-ops/
+runs/
