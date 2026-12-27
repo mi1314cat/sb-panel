@@ -32,6 +32,7 @@
 - [分享链接分发](#分享链接分发)
 - [客户端面板](#客户端面板)
 - [已知不可用的组合](#已知不可用的组合)
+- [非交互接入（sbcli）](#非交互接入sbcli)
 - [卸载](#卸载)
 
 ---
@@ -52,7 +53,7 @@ bash <(curl -Ls https://github.com/mi1314cat/sb-panel/raw/refs/heads/main/instal
 
 第一次装完，按这个顺序最省事：
 
-1. **菜单 1 → 内核安装**：确认 sing-box 版本（1.14.2）
+1. **菜单 1 → 内核安装**：确认 sing-box 版本（1.14.11）
 2. **菜单 2 → 11 全协议一键生成**：一次建出全套节点，回答几个问题即可
 3. **菜单 9 → 客户端产物**：导出 JSON / YAML / 分享链接
 4. 客户端导入，或把分享链接发给别人
@@ -496,7 +497,7 @@ sing-box generate ech-keypair <你的域名>
 创建 Reality / AnyTLS / VLESS / VMess / Trojan / ShadowTLS 节点时会问，
 默认 `chrome`，回车即用默认值，也支持直接输入英文名。
 
-可选值（sing-box 1.14.2 逐个 `sing-box check` **实测**得出）：
+可选值（sing-box 1.14.11 逐个 `sing-box check` **实测**得出）：
 
 `chrome` `firefox` `edge` `safari` `360` `qq` `ios` `android` `random` `randomized`
 
@@ -915,7 +916,7 @@ SB 的分享地址**自己声明**"我是哪个内核的哪个发行版、我提
 
 ```
 http://<host>:9443/share/<token>?interop=1&kernel=sing-box&distribution=sing-box
-   &version=1.14.2&formats=uri,sing-box&url-sing-box=<原生 token 的地址>
+   &version=1.14.11&formats=uri,sing-box&url-sing-box=<原生 token 的地址>
 ```
 
 * **主产品 = 普通话 = URI 列表**（一行一个分享链接）：xbd / mihomo / 第三方面板都能读。
@@ -1009,7 +1010,7 @@ bash tools/check_share_links.sh \
 **不调 `apply_change`/`do_start`**，所以不会重启生产服务；若 `/etc/sb-client.env`
 把 `CLIENT_ROOT` 抢走，这一段立刻 fail-closed 退出。
 
-实测基线（CC 真机 arm64 + sing-box 1.14.2 内核）：**13 节点导入 / check 通过 /
+实测基线（CC 真机 arm64 + sing-box 1.14.11 内核）：**13 节点导入 / check 通过 /
 真连 204**；改前（`7009d93`）与改后（本次修复）逐项一致 —— 对角线没有倒退。
 
 > 注意区分**修复在仓库 HEAD** 与**修复已分发到某台服务器**：改完代码不等于
@@ -1219,6 +1220,44 @@ rebuild with -tags with_gvisor
 
 ---
 
+## 非交互接入（sbcli）
+
+其他项目 / 脚本无人值守接入走正式非交互契约，不模拟菜单、不需要 TTY：
+
+```bash
+python3 src/conf/sbcli.py --json --yes <command> [args]
+# 或经主入口转发（--json/--yes 任意位置均可）
+bash src/sing-box.sh --json node add reality --port 21001 --server example.com
+
+sbcli --json status
+sbcli --json node list
+sbcli --json batch list            # 协议 / 暴露场景 / 风险 / 是否推荐
+sbcli --json batch add --dry-run   # 预览默认推荐集与计划端口，不写盘
+sbcli --json kernel status|update|rollback
+sbcli --json config check|backup
+sbcli --json service start|stop|restart|status
+```
+
+契约要点：
+
+- `--json` 时 stdout 只有 `{"ok":bool,"code":int,"data":...,"error":...}`，
+  日志走 stderr；失败绝不返回 0。
+- 退出码：`0` 成功且已生效 / `1` 运行失败 / `2` 用法错误 /
+  `3` 校验或冲突（重名、端口占用、配置 check 失败）/ `4` 不存在 /
+  `5` 批量部分成功。
+- node add/del、batch、config restore、endpoint、kernel install/update
+  均为事务：快照 → 写 → `sing-box check -C config` → 原本运行则重启验活 →
+  任一步失败全回滚并返回非零。
+- 密钥不走 argv：WireGuard 私钥用 `--private-key-env VAR` 或
+  `--private-key-file`。环境变量 `SB_ROOT` / `SB_CONFIG_DIR` / `SB_OUT_DIR` /
+  `SB_BACKUP_DIR` / `SB_BIN` / `SB_SERVICE` 可覆盖默认路径。
+- 一键全协议默认推荐集 reality+hysteria2+anytls+shadowsocks；
+  `--select` 勾选，全选 `--all` 需 `--yes`（暴露面大）。
+
+完整命令与参数表见 [docs/integration.md](docs/integration.md)。
+
+---
+
 ## 卸载
 
 ```bash
@@ -1237,5 +1276,5 @@ bash conf/uninstall.sh       # 1) 卸载 SB 整套  2) 仅停服务
 
 - 本项目面向**个人自用 / 小规模部署**，不是通用生产级面板
 - 端口冲突、证书续期、CDN 配置这些需要你自己在系统层处理，面板只做检查和提示
-- 文档里所有实测结论基于 **sing-box 1.14.2 / Debian 13 (6.12 内核)**，
+- 文档里所有实测结论基于 **sing-box 1.14.11 / Debian 13 (6.12 内核)**，
   升级内核版本后请重新验证

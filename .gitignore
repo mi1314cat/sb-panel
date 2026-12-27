@@ -15,3 +15,5 @@ __pycache__/
 Thumbs.db
 tmp-ops/
 runs/
+.pytest_cache/
+*.pyo
