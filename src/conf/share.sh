@@ -59,6 +59,9 @@ _sb_share_list() {
 # 输出 **token**(不再返回文件路径 —— 存储已经不在本地了)。
 _sb_share_find() {
     local c="${1:-}" js
+    # 空选择绝不能匹配: 下面的 token 前缀匹配 t.startswith("") 恒真,
+    # 缺参调用 toggle/del/regen 会误伤列表第一条分享并报 [OK]。
+    [[ -n "$c" ]] || return 1
     js=$(_sb_share_list)
     [[ -z "$js" || "$js" == "[]" ]] && return 1
     printf '%s' "$js" | python3 -c '
@@ -733,9 +736,13 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             # 之后那个文件根本不存在, rm 对不存在的路径返回 0, 于是**报"已删除"
             # 而什么都没删**(静默假成功)。这类"看起来成功"的失败在本项目出现过。
             del_share "${2:-}" || exit 1 ;;
-        toggle) toggle_share "$2" ;;
-        regen) regen_share "$2" ;;
-        *) while true; do
+        toggle)
+            [[ -n "${2:-}" ]] || { echo "用法: share.sh toggle <编号|token|tag>" >&2; exit 2; }
+            toggle_share "$2" ;;
+        regen)
+            [[ -n "${2:-}" ]] || { echo "用法: share.sh regen <编号|token|tag>" >&2; exit 2; }
+            regen_share "$2" ;;
+        "") while true; do
             print_title "分享链接管理 (share)"
             echo -e "${CYAN}1)${RESET} 生成链接 (选节点)"
             echo -e "${CYAN}2)${RESET} 生成全部节点链接 (一个链接带全部)"
@@ -779,5 +786,6 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             esac
             read -r -p "回车继续..." _ || { echo; exit 0; }
         done ;;
+        *) echo "用法: share.sh [create <tag>|create-all|create-yaml|list|del|toggle|regen|check|revoke-tag]" >&2; exit 2 ;;
     esac
 fi

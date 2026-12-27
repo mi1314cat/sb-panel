@@ -236,6 +236,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         share-yaml|merged-share) merged_yaml_share ;;
         single) single_yaml_view ;;
         path)   path_view ;;
-        *)      show_menu ;;
+        "")     show_menu ;;
+        *) echo "用法: artifacts.sh [json|yaml|share|all|links|merged|share-yaml|single|path]" >&2; exit 2 ;;
     esac
 fi

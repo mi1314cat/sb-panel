@@ -255,7 +255,7 @@ fakeip_on() {
 
 fakeip_off() {
     dns_edit '.dns.servers |= map(select(.tag != "fakeip"))
-              | .dns.rules  |= map(select((.server? // "") != "fakeip"))'
+              | .dns.rules  |= map(select((.server? // "") != "fakeip"))' || return 1
     print_ok "FakeIP 已关闭"
 }
 
@@ -299,6 +299,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         ads) ads_on ;; ads-off) ads_off ;;
         fakeip) fakeip_on "$2" ;; fakeip-off) fakeip_off ;;
         check) sb_check ;;
-        *) menu ;;
+        "") menu ;;
+        *) echo "用法: dns.sh [init|show|addserver|delserver|final|ads|ads-off|fakeip|fakeip-off|check]" >&2; exit 2 ;;
     esac
 fi

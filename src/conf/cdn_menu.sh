@@ -27,7 +27,7 @@ cdn_menu() {
         # 重定向, 所以只有菜单 10 有这个怪样子。
         # 顺带: 菜单有 1-10 共 10 项, [0-9] 是错的 (同主菜单的老毛病)。
         local c=""
-        read -r -p "请选择 [0-10]: " c || return 0
+        read -r -p "请选择 [0-9]: " c || return 0
         case "${c// /}" in
             1) cdn_auto_insert ;;
             2) cdn_gen_nginx_conf ;;
@@ -57,7 +57,7 @@ cdn_list_nodes() {
         t=$(jq -r '.inbounds[0].transport.type // "tcp"' "$f" 2>/dev/null)
         port=$(jq -r '.inbounds[0].listen_port' "$f" 2>/dev/null)
         if cdn_config_supported "$f"; then
-            ok="✓ 可走"
+            ok="✓ 可走"; n=$((n+1))
         else
             cdn_transport_supported "$t" || why="$t 不支持"
             if [[ -z "$why" ]]; then
@@ -69,8 +69,8 @@ cdn_list_nodes() {
     done
     shopt -u nullglob
     echo >&2
-    print_info "可走 CDN: $n 个" 2>/dev/null
-    print_info "只有 ws/grpc/http(2) + 真证书才能走 CDN" 2>/dev/null
+    print_info "可走 CDN: $n 个"
+    print_info "只有 ws/grpc/http(2) + 真证书才能走 CDN"
 }
 
 # ---------- 证书检测 ----------
@@ -280,6 +280,9 @@ cdn_auto_insert() {
     print_info "重载命令 (请自己执行, 自动化不碰你的服务):"
     print_info "  docker exec nginx nginx -s reload    (Docker 部署)"
     print_info "  systemctl reload nginx               (宿主部署)"
+    # 一个站点都没插入成功时不能报成功: 调用方 (批量/CDN 自动配置)
+    # 靠退出码判断是否需要提示手工处理。
+    (( ok > 0 )) || return 1
     return 0
 }
 

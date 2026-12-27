@@ -32,7 +32,16 @@ add_config() {
     listen_port=$(safe_read_port)
     local dst_addr dst_port net
     dst_addr=$(safe_read "目标地址 (IP/域名)" "127.0.0.1")
-    dst_port=$(safe_read_port)
+    # 目标端口不能用 safe_read_port: 那是给监听端口的校验 (拒绝特权端口 +
+    # 拒绝已被占用), 而转发目标恰恰通常是本机已在监听的服务端口
+    # (80/443/已有节点端口) —— 用它会让"转发到本机已有服务"永远填不进去,
+    # 最后只能落到随机默认端口, 生成一条指向空气的转发还报 [OK]。
+    while true; do
+        printf '目标端口 (1-65535): ' >&2; read -r dst_port || return 1
+        dst_port=$(clean_input "$dst_port")
+        [[ "$dst_port" =~ ^[0-9]+$ ]] && (( 10#$dst_port >= 1 && 10#$dst_port <= 65535 )) && break
+        print_error "目标端口必须是 1-65535 的数字"
+    done
     echo "网络: 1)TCP 2)UDP 3)TCP+UDP（拆两份, tcp/tcpUDP 合并为一条 tcp udp）"
     read -r -p "选择 (默认 TCP): " n; n=$(clean_input "$n")
     case "$n" in
@@ -112,6 +121,7 @@ delete_config() {
     idx=$(printf "%02d" "$num")
     file="$SB_CONFIG_DIR/$PROTO-$idx.json"; tag="$PROTO$idx"
     [[ -f "$file" ]] || { print_error "编号不存在"; return 1; }
+    local fw_port; fw_port=$(jq -r '.inbounds[0].listen_port // empty' "$file" 2>/dev/null)
 
     rm -f "$file"
     # 清理对应 route 规则 (tag 或 tagtcp)
@@ -119,6 +129,9 @@ delete_config() {
         write_config "$ROUTE_FILE" "$(jq --arg t "$tag" --arg t2 "${tag}tcp" '.route.rules |= map(select((.inbound? // ["-x-"] | tostring) != ([$t] | tostring) and ((.inbound? // ["-y-"] | tostring) != ([$t2] | tostring))))' "$ROUTE_FILE")" || true
     fi
     sb_check && sb_reload || true
+    # 添加时 open_port 放行过监听端口, 删除时必须关掉, 否则防火墙规则
+    # 永久残留 (端口已无服务却仍对外放行, 且卸载时配置已删无法认领)。
+    [[ -n "$fw_port" ]] && close_node_port "$fw_port" "$tag" 2>/dev/null || true
     print_ok "已删除 $tag"
 }
 
@@ -129,7 +142,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         list) list_configs ;;
         del)  delete_config ;;
         check) sb_check ;;
-        *)
+        "")
             while true; do
                 print_title "端口转发管理"
                 echo -e "${CYAN}1)${RESET} 添加转发"
@@ -142,9 +155,10 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
                     2) list_configs ;;
                     3) delete_config ;;
                     0) break ;;
-                    *) ;;
+                    *) print_error "无效选项 $c" ;;
                 esac
                 read -r -p "按回车继续..." _ || { echo; exit 0; }
             done ;;
+        *) echo "用法: portforward.sh [add|list|del|check]" >&2; exit 2 ;;
     esac
 fi

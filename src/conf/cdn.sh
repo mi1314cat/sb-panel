@@ -327,6 +327,7 @@ if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
         artifacts) cdn_gen_all_nodes ;;
         remove)     cdn_auto_remove ;;
         help|-h|--help) cdn_show_help ;;
-        *)         cdn_menu ;;
+        ""|cdn_menu) cdn_menu ;;
+        *) echo "用法: cdn.sh [nginx|certs|nodes|artifacts|remove|help]" >&2; exit 2 ;;
     esac
 fi

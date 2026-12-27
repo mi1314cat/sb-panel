@@ -914,6 +914,22 @@ delete_config() {
     [[ -n "$tag" ]] || { print_error "读不出 tag, 已放弃"; return 1; }
     otype="$(jq -r '.outbounds[0].type // empty' "$file" 2>/dev/null)"
     refs=$(jq '[.route.rules[]? | select(.outbound? == $t)] | length' --arg t "$tag" "$ROUTE_FILE" 2>/dev/null || echo 0)
+    # selector/urltest 成员与 detour 引用同样是悬空引用: 只查 route.rules
+    # 会把被策略组引用的出站删掉, 之后整份配置 check FATAL
+    # (dependency[tag] not found), 且文件已删无从恢复。先拦住。
+    local member_refs
+    member_refs=$(jq -s --arg t "$tag" '[.[]?.outbounds[]? | select((.outbounds? // []) | index($t)) | .tag] | unique | join(",")' "$SB_CONFIG_DIR"/*.json 2>/dev/null)
+    if [[ -n "$member_refs" && "$member_refs" != '""' ]]; then
+        print_error "出站 $tag 仍被策略组引用: $member_refs"
+        print_error "请先删除/修改这些 selector/urltest 出站, 再删除 $tag (直接删会让整份配置无法启动)"
+        return 1
+    fi
+    local detour_refs
+    detour_refs=$(jq -s --arg t "$tag" '[.[]?.outbounds[]? | select(.detour? == $t) | .tag] | unique | join(",")' "$SB_CONFIG_DIR"/*.json 2>/dev/null)
+    if [[ -n "$detour_refs" && "$detour_refs" != '""' ]]; then
+        print_error "出站 $tag 仍被 detour 引用: $detour_refs, 请先删除引用它的出站"
+        return 1
+    fi
     if (( refs > 0 )); then
         sb_ask "该出站被 $refs 条 分流/绑定 规则引用; 删除后规则改回 direct? [Y/n]: "; fc="$REPLY"
         fc=$(clean_input "$fc"); [[ -z "$fc" ]] && fc=y
@@ -931,6 +947,9 @@ delete_config() {
                 fi
             } ;;
     esac
+    # 先留一份副本: 删除后 check 失败时必须能把文件恢复回来,
+    # 不能只报"check 失败"就把坏配置留在盘上。
+    local _bak; _bak=$(mktemp) && cp -f "$file" "$_bak"
     rm -f "$file"
     # 关键: 用户同意删除时, 引用保护必须真的执行, 且与自检成败无关。
     # 旧实现只在"自检失败"分支里改写, 自检通过时却照样打印 "已切回 direct",
@@ -942,6 +961,7 @@ delete_config() {
         swapped=0
     fi
     if sb_check; then
+        [[ -n "${_bak:-}" ]] && rm -f "$_bak"
         sb_reload || true
         print_ok "已删除出站 $tag"
         if (( swapped )); then
@@ -953,6 +973,10 @@ delete_config() {
         fi
     else
         print_error "删除后 sing-box check 失败; 若是悬空 tag 引用, 请检查 $ROUTE_FILE"
+        if [[ -n "${_bak:-}" && -f "$_bak" ]]; then
+            cp -f "$_bak" "$file" && rm -f "$_bak"
+            print_warn "已恢复被删出站文件 $file (删除未生效, 配置保持可启动)"
+        fi
         return 1
     fi
 }
@@ -1146,6 +1170,11 @@ f,port,tag,cfgdir=sys.argv[1:5]
 o=json.load(open(f))["outbounds"]
 # detour 组合 (如 ShadowTLS 外壳 + 内层 SS) 必须成对加载, 单独测内层必然失败
 need=[ob.get("detour") for ob in o if isinstance(ob.get("detour"),str)]
+# selector/urltest 的成员同样必须成对加载, 否则自检必然
+# "dependency not found" 假失败, 还会误触发规则回退 direct。
+for ob in o:
+    for m in ob.get("outbounds") or []:
+        if isinstance(m,str): need.append(m)
 if need:
     have={x.get("tag") for x in o}
     for g in sorted(os.listdir(cfgdir)):
@@ -1155,6 +1184,10 @@ if need:
         for x in d.get("outbounds",[]):
             if isinstance(x,dict) and x.get("tag") in need and x.get("tag") not in have:
                 o.append(x); have.add(x.get("tag"))
+                # 成员的 detour/子成员也要跟上 (嵌套组)
+                if isinstance(x.get("detour"),str): need.append(x["detour"])
+                for m in x.get("outbounds") or []:
+                    if isinstance(m,str): need.append(m)
 cfg={"log":{"level":"warn"},
      "inbounds":[{"type":"mixed","tag":"mix","listen":"127.0.0.1","listen_port":int(port)}],
      "outbounds":o,
@@ -1215,7 +1248,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         check) sb_check ;;
         selftest) shift; selftest_outbound "$@" || true ;;
         swap) swap_outbound_rules "$2"; sb_check && sb_reload || true ;;
-        *)
+        "")
+
             while true; do
                 print_title "出站管理"
                 echo -e "${CYAN}1)${RESET} 手动添加出站 (socks/http/ss/vmess/vless/trojan/hy2/tuic/anytls/shadowtls/snell + selector/urltest)"
@@ -1242,9 +1276,10 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
                     9)  bind_del ;;
                     10) selftest_all ;;
                     0)  break ;;
-                    *)  ;;
+                    *)  print_error "无效选项 $c" ;;
                 esac
                 read -r -p "按回车继续..." _ || { echo; exit 0; }
             done ;;
+        *) echo "用法: outbound.sh [add|list|del|share|selftest|check]" >&2; exit 2 ;;
     esac
 fi

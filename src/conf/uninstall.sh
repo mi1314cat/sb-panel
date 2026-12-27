@@ -14,7 +14,7 @@ SB_ROOT="${SB_ROOT:-$SELF_DIR}"
 # 新装机器上它根本不存在, 停止/删除都是空操作。
 # 注意: 公共基础服务 proxy-share-service **不**在这里 —— 它是 M/SB/X 共用的,
 # 卸载 SB 绝不能把它带走。
-SERVICES=(sing-box.service sing-box-share.service)
+SERVICES=("${SB_SERVICE:-sing-box}.service" sing-box-share.service)
 FORCE="${FORCE:-0}"
 
 # 本文件由 run_module 以独立 bash 进程执行, **不会**继承主脚本 source 的
@@ -47,7 +47,7 @@ show_impact() {
     print_title "SB-Panel 卸载影响范围"
     echo "将停止/移除:" >&2
     for s in "${SERVICES[@]}"; do echo "  - $s" >&2; done
-    echo "  - /etc/systemd/system/{sing-box,sing-box-share}.service" >&2
+    echo "  - /etc/systemd/system/{${SB_SERVICE:-sing-box},sing-box-share}.service" >&2
     echo "  - $SB_ROOT (面板脚本/config/out 分享链接/备份)" >&2
     echo "" >&2
     echo -e "${GREEN}绝不触碰:${RESET}" >&2
@@ -272,6 +272,31 @@ do_uninstall() {
                 fi ;;
         esac
     fi
+    # 分享令牌存在公共分享服务里, 删目录带不走它们: 不吊销的话
+    # 已发出的链接会活到过期, 指向已卸载的节点 (还能拉到旧配置)。
+    # 只删 provider=sing-box 的记录 (share_client 强制带 provider,
+    # 结构上碰不到 M/X 的分享)。
+    local _sc="$SELF_DIR/conf/share_client.py" _revoked=0
+    if [[ -f "$_sc" ]]; then
+        _revoked=$(python3 - "$_sc" <<'PYEOF' 2>/dev/null || echo 0
+import subprocess, json, sys
+sc = sys.argv[1]
+try:
+    recs = json.loads(subprocess.check_output(["python3", sc, "list"], text=True, timeout=20))
+except Exception:
+    print(0); raise SystemExit
+n = 0
+for r in recs:
+    tok = r.get("token", "")
+    if tok and subprocess.run(["python3", sc, "delete", "--token", tok],
+                              capture_output=True, timeout=20).returncode == 0:
+        n += 1
+print(n)
+PYEOF
+)
+        [[ "$_revoked" =~ ^[0-9]+$ ]] || _revoked=0
+        (( _revoked > 0 )) && print_ok "已吊销 $_revoked 条分享链接 (公共分享服务)"
+    fi
     local b=""
     if [[ "${FORCE:-0}" == "1" ]]; then b="y"
     else read -r -p "是否删除 $SB_ROOT 目录 (含全部节点配置/备份)? [y/N]: " b; fi
@@ -313,7 +338,7 @@ menu() {
     read -r -p "选择: " c
     case "$(echo "$c"|tr A-Z a-z)" in
         1) do_uninstall; return $? ;;
-        2) systemctl stop sing-box sing-box-share 2>/dev/null; print_ok "服务已停止 (配置未动)" ;;
+        2) systemctl stop "${SB_SERVICE:-sing-box}" sing-box-share 2>/dev/null; print_ok "服务已停止 (配置未动)" ;;
         0) return 0 ;;
         *) print_err "无效选择"; return 2 ;;
     esac

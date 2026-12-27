@@ -128,7 +128,11 @@ EOF
         print_warn  "提示: sing-box check 不联网, 无法验证 URL 是否真的可下载"
         return 1
     fi
-    sb_reload && print_ok "规则集已添加: $tag"
+    if ! sb_reload; then
+        print_error "规则集已写入但服务重载失败: $tag (配置已落盘, 请检查服务状态)"
+        return 1
+    fi
+    print_ok "规则集已添加: $tag"
     return 0
 }
 
@@ -211,7 +215,10 @@ PYS
         print_error "删除后 sing-box check 未通过; 请用备份目录 $SB_BACKUP_DIR 恢复"
         return 1
     fi
-    sb_reload || true
+    if ! sb_reload; then
+        print_error "规则集 $t 已删除但服务重载失败, 请检查服务状态"
+        return 1
+    fi
     print_ok "已删除规则集 $t (定义已移除, 相关引用已清理)"
 }
 
@@ -227,6 +234,10 @@ init_route() {
   }
 }' || return 1
         print_ok "03-route.json 骨架已生成"
+        sb_check || { print_error "骨架已生成但 sing-box check 未通过 (多半是引用的 rule_set 未定义)"; return 1; }
+        sb_reload || { print_error "骨架已生成但服务重载失败"; return 1; }
+    else
+        print_info "03-route.json 已存在, 未做改动"
     fi
 }
 
@@ -268,6 +279,8 @@ route_menu() {
             apply_edit "$ROUTE_FILE" --arg t "$tag" '.route.rules |= map(select((.rule_set? // ["-x-"] | tostring) != ([$t] | tostring)))' \
                 && print_ok "规则已删除"
             ;;
+        0) return 0 ;;
+        *) print_error "无效选项 $c"; return 1 ;;
     esac
 }
 
@@ -307,6 +320,7 @@ menu() {
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-}" in
         list)  list_ruleset ;; add) add_ruleset ;; del) del_ruleset ;; route) route_menu ;; check) sb_check ;;
-        *)     menu ;;
+        "")    menu ;;
+        *) echo "用法: ruleset.sh [list|add|del|route|check]" >&2; exit 2 ;;
     esac
 fi

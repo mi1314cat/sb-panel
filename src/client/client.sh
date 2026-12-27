@@ -309,7 +309,7 @@ SB_PROXY_MODE_FILE="${SB_PROXY_MODE_FILE:-$CLIENT_ROOT/share-state/proxy-mode}"
 #      强制它们进 sing-box 内置 DNS, 应用自己发的 53 也拦得住
 #   3. 拒绝 QUIC (udp/443), 避免应用用 DoQ/QUIC 绕开我们指定的解析器
 # 默认两条 DoH: 国内阿里 (走代理快) + Cloudflare (兜底, 走代理)。
-DNS_ENABLED="${DNS_ENABLED:-1}"
+DNS_ENABLED="${DNS_ENABLED:-1}"; export DNS_ENABLED  # regen_selector 的 python 要据此决定是否写 resolver
 DNS_MAIN="${DNS_MAIN:-223.5.5.5}"          # 阿里 DoH, IP 直连避免引导解析
 DNS_MAIN_HOST="${DNS_MAIN_HOST:-dns.alidns.com}"
 DNS_FALLBACK="${DNS_FALLBACK:-1.1.1.1}"   # Cloudflare DoH
@@ -590,7 +590,7 @@ node_count() {
     [[ "$n" =~ ^[0-9]+$ ]] || n=0
     echo "$n"
 }
-node_file_count(){ local n=0; for f in "$CLIENT_NODE_DIR"/node-*.json; do [[ -f "$f" ]] && n=$((n+1)); done; echo "$n"; }
+node_file_count(){ local n=0; for f in "$CLIENT_NODE_DIR"/node-*.json; do [[ -f "$f" && "$f" != *.meta.json ]] && n=$((n+1)); done; echo "$n"; }
 
 # ---------- install: 单独下载内核到 client 目录 ----------
 # ---------- 卸载 ----------
@@ -725,7 +725,7 @@ do_install() {
     local ok=0 url vn="${ver_url#v}"
     [[ "$vn" == "$ver_url" ]] && vn="$ver_url"
     local libc_suffix=""
-    for libc_suffix in "-glibc" "" "-musl"; do
+    for libc_suffix in "" "-glibc" "-musl"; do  # generic 包带 libcronet.so (naive 必需), glibc 包不带
         url="https://github.com/SagerNet/sing-box/releases/download/$tag/sing-box-${vn}-linux-${arch}${libc_suffix}.tar.gz"
         if curl -fsSL --max-time 300 "$url" -o "$CLIENT_ROOT/core/core.tgz" 2>/dev/null; then ok=1; break; fi
     done
@@ -992,7 +992,22 @@ if tags and "AUTO" not in proxy_items:
     proxy_items=list(proxy_items)+["AUTO"]
 
 if not tags:
-    cfg={"outbounds":[]}
+    # 无节点时也不能写空 outbounds: 缺 route.default_domain_resolver
+    # 会让 1.14 内核 check 直接 FATAL, init 失败后 last-good 保存也失败,
+    # 于是连"添加第一个节点"都被中止 —— 新鲜客户端死锁。
+    # 给一份可启动的 direct 骨架 (与有节点时同一套 route/resolver)。
+    cfg={"outbounds":[{"type":"direct","tag":"direct"}],
+         "route":{"final":"direct",
+                  "auto_detect_interface":True,
+                  "rules":[
+                    {"ip_is_private":True,"outbound":"direct"},
+                    {"protocol":"dns","action":"hijack-dns"},
+                    {"port":53,"action":"hijack-dns"},
+                    {"port":[135,137,138,139,5353],"action":"reject"},
+                    {"network":"udp","port":443,"action":"reject"}
+                  ]}}
+    if os.environ.get("DNS_ENABLED","1")=="1":
+        cfg["route"]["default_domain_resolver"]={"server":"doh-main"}
 else:
     cfg={"outbounds":obs+gsel+[
        {"type":"selector","tag":"PROXY","outbounds":proxy_items,"default":proxy_items[0]},
@@ -2195,17 +2210,17 @@ add_snell_manual() {
 # ---------- 简易本地代理节点 (SOCKS / HTTP) ----------
 add_local_proxy() {
     local t addr port user pass tag defport
-    echo    printf "  ${CYAN}1)${RESET} socks5   ${DIM}(另一个内核的本地 SOCKS 端口)${RESET}\n"
+    printf "  ${CYAN}1)${RESET} socks5   ${DIM}(另一个内核的本地 SOCKS 端口)${RESET}\n"
     printf "  ${CYAN}2)${RESET} http     ${DIM}(另一个内核的本地 HTTP 端口)${RESET}\n"
     printf "  ${CYAN}3)${RESET} snell    ${DIM}(sing-box 原生 Snell v4/v6 出站)${RESET}\n"
     printf "  ${CYAN}0)${RESET} 取消\n"
     local c
-    read -r -p "  节点类型 [1-3, 回车=1]: " c || { echo; return 0; }
+    read -r -p "  节点类型 [1-3, 回车=1]: " c || { echo; return 1; }
     c="${c// /}"
     case "$c" in
         3) add_snell_manual; return $? ;;
         2) t="http";     defport=7890 ;;
-        0) return 0 ;;
+        0) print_msg "已取消"; return 1 ;;
         *) t="socks";    defport=1080 ;;
     esac
 
@@ -2257,7 +2272,7 @@ add_local_proxy() {
 
     echo "$t://$addr:$port" > "$CLIENT_NODE_DIR/node-$tag.txt"
     printf '{"tag":"%s","source":"local","imported_at":"%s"}\n' "$tag" "$(date -Is)" \
-        > "$CLIENT_NODE_DIR/node-$tag.meta.json"
+        > "$CLIENT_NODE_DIR/node-$tag.meta"  # 与其它导入路径一致: .meta.json 会被 node-*.json 误当节点文件
     regen_selector
     print_ok "已添加 $tag  ($t://$addr:$port${user:+ 用户 $user}); 现 $(node_count) 个可用节点"
 }
@@ -2359,7 +2374,9 @@ list_nodes() {
     printf '%s' "$NODE_LIST"
 }
 print_nodes() {
-    list_nodes || { print_warn "还没有任何节点"; return 1; }
+    # list_nodes 同时吐 stdout 给管道调用方; 这里只要 NODE_LIST 全局变量,
+    # 不重定向会把原始 TSV 漏到界面上, 还会污染 node_by_index 的捕获。
+    list_nodes >/dev/null || { print_warn "还没有任何节点"; return 1; }
     local i=1 tag typ srv
     echo
     printf "  ${CYAN}%4s  %-44s %-13s %s${RESET}\n" "序号" "节点名" "类型" "地址"
@@ -2374,7 +2391,7 @@ print_nodes() {
 }
 node_by_index() { # <序号> -> stdout: tag
     local n="$1" i=1 tag rest
-    list_nodes || return 1
+    list_nodes >/dev/null || return 1
     while IFS=$'\t' read -r tag rest; do
         if [[ "$i" == "$n" ]]; then printf '%s' "$tag"; return 0; fi
         i=$((i+1))
@@ -3167,7 +3184,7 @@ case "$_cmd" in
     list)
         (( $# == 0 )) || { print_err "用法: client.sh list (无参数)"; usage >&2; exit 2; }
         for f in "$CLIENT_NODE_DIR"/node-*.json; do
-            [[ -f "$f" ]] && basename "$f" .json | sed 's/^node-//'
+            [[ -f "$f" && "$f" != *.meta.json ]] && basename "$f" .json | sed 's/^node-//'
         done
         exit 0 ;;
     install|init|check|start|stop|restart|reload|service|settings|install-ui|info)

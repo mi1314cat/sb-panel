@@ -178,7 +178,7 @@ do_install() { # do_install <version>
 
 # ---- service 安装（仅一次骨架）----
 install_service() {
-    cat > /etc/systemd/system/sing-box.service <<EOF
+    cat > "/etc/systemd/system/$SB_SERVICE.service" <<EOF
 [Unit]
 Description=sing-box unified service (sb-panel)
 After=network.target
@@ -196,8 +196,8 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable sing-box >/dev/null 2>&1
-    print_ok "systemd 服务已安装: /etc/systemd/system/sing-box.service (单 service 管理整个配置目录)"
+    systemctl enable "$SB_SERVICE" >/dev/null 2>&1
+    print_ok "systemd 服务已安装: /etc/systemd/system/$SB_SERVICE.service (单 service 管理整个配置目录)"
 }
 
 # ---- 更新（检测最新，已是最新则跳过）----
@@ -294,7 +294,7 @@ do_uninstall() {
     [[ "$yn" =~ ^[yY] ]] || return 0
     systemctl stop "$SB_SERVICE" 2>/dev/null || true
     systemctl disable "$SB_SERVICE" 2>/dev/null || true
-    rm -f /etc/systemd/system/sing-box.service
+    rm -f "/etc/systemd/system/$SB_SERVICE.service"
     systemctl daemon-reload
     rm -f "$SB_BIN" "$SB_LIBCRONET"
     print_ok "已卸载内核与 service。配置保留于 $SB_ROOT/config（手动确认后可删除）"
@@ -309,7 +309,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             ver="${ver#v}"
             if [[ -z "$ver" ]]; then print_error "无法查询最新版本 (API/网络), 请稍后重试或手动指定: core.sh install 1.12.0"; exit 1; fi
             do_install "$ver" || exit $?
-            if [[ ! -f /etc/systemd/system/sing-box.service ]]; then
+            if [[ ! -f "/etc/systemd/system/$SB_SERVICE.service" ]]; then
                 install_service || exit $?
             fi
             ;;
@@ -317,7 +317,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             ver="$(sb_latest_pre)"
             if [[ -z "$ver" ]]; then print_error "无法查询最新 pre-release 版本 (API/网络)"; exit 1; fi
             do_install "$ver" || exit $?
-            [[ -f /etc/systemd/system/sing-box.service ]] || install_service || exit $?
+            [[ -f "/etc/systemd/system/$SB_SERVICE.service" ]] || install_service || exit $?
             ;;
         update)      do_update ;;
         status)      core_status ;;

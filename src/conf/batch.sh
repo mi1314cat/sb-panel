@@ -135,6 +135,15 @@ wipe_all_nodes() {
         print_warn "未创建备份目录; 若清空后校验失败将无法自动回滚"
     fi
     backup_config config >/dev/null 2>&1
+    # 吊销前先数公共服务上的分享条数, 供结尾如实汇报
+    SB_WIPE_SHARES_BEFORE=0
+    local _sc="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/share_client.py"
+    if [[ -f "$_sc" ]]; then
+        SB_WIPE_SHARES_BEFORE=$(python3 "$_sc" list 2>/dev/null | python3 -c 'import sys,json
+try: print(len(json.load(sys.stdin)))
+except Exception: print(0)' 2>/dev/null || echo 0)
+        [[ "$SB_WIPE_SHARES_BEFORE" =~ ^[0-9]+$ ]] || SB_WIPE_SHARES_BEFORE=0
+    fi
     local n=0 t tags=()
     for f in "${victims[@]}"; do
         tags=()
@@ -146,9 +155,13 @@ wipe_all_nodes() {
     # 兜底: 任何形态的残留产物
     rm -f "$SB_OUT_DIR"/sb_client-*.json "$SB_OUT_DIR"/sb_client-*.yaml \
           "$SB_OUT_DIR"/sb_share-*.txt "$SB_OUT_DIR"/sb_meta-*.json \
+          "$SB_OUT_DIR"/share_tag-*.txt "$SB_OUT_DIR/sb_cdn-nginx-location.conf" \
           "$SB_OUT_DIR/sb_client-all.json" "$SB_OUT_DIR/sb_client-all.yaml" \
           "$SB_OUT_DIR/sb_links-all.txt"
-    # 吊销全部分享令牌 (含 all 聚合分享) —— 旧链接立刻失效
+    # 吊销全部分享令牌 (含 all 聚合分享) —— 旧链接立刻失效。
+    # 令牌存储在公共分享服务 (drop_node_artifacts -> revoke_tag 已逐个吊销),
+    # 本地 share/shares 是旧版遗留目录; 计数要以公共服务为准,
+    # 否则明明吊销了却报"吊销 0 个", 用户会以为旧链接还活着。
     local shares_dir="$SB_ROOT/share/shares"
     local revoked=0
     if [[ -d "$shares_dir" ]]; then
@@ -157,6 +170,7 @@ wipe_all_nodes() {
             rm -f "$sf"; revoked=$(( revoked + 1 ))
         done
     fi
+    revoked=$(( revoked + ${SB_WIPE_SHARES_BEFORE:-0} ))
 
     if ! sb_check; then
         print_error "清空后配置校验失败, 自动从备份回滚"

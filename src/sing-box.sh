@@ -166,7 +166,8 @@ update_scripts() {
     if [[ "$lo" == "$re" ]]; then print_ok "管理脚本已是最新版本 (当前: $lo)"; return 0; fi
     print_info "当前版本: $lo"; print_info "最新版本: $re"
     read -r -p "确认更新? [y/N]: " m
-    [[ "$(clean_input "$m")" == y* || -z "$m" ]] || return 0
+    # [y/N] 的默认是 N: 空回车/EOF 不能当确认 (否则无人值守时自动覆盖脚本)
+    [[ "$(clean_input "$m")" == y* ]] || { print_warn "已取消更新"; return 0; }
     git -C "$up" reset -q --hard FETCH_HEAD
     cp -f "$up/src/sing-box.sh" "$SELF_DIR/" && cp -rf "$up/src/conf/." "$SELF_DIR/conf/"
     chmod +x "$SELF_DIR/sing-box.sh" "$SELF_DIR/conf/"*.sh
@@ -291,7 +292,7 @@ init_base() {
         write_config "$SB_CONFIG_DIR/00-direct.json" '{"outbounds":[{"type":"direct","tag":"direct"}]}' || return 1
     fi
     sb_check || return 1
-    if [[ ! -f /etc/systemd/system/sing-box.service ]]; then
+    if [[ ! -f "/etc/systemd/system/$SB_SERVICE.service" ]]; then
         bash "$SELF_DIR/conf/core.sh" service
     fi
     sb_restart || sb_reload
