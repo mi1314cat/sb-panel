@@ -25,6 +25,27 @@ run_module() { # run_module <module.sh-name> [args...]
     return $?
 }
 
+# 非交互 CLI (sbcli.py): kernel/config/batch 子命令、node add 带参数、
+# 以及任何位置出现 --json/--yes 时, 原样转发并透传退出码。
+run_sbcli() {
+    if [[ ! -f "$SELF_DIR/conf/sbcli.py" ]]; then
+        echo "[Error] 未找到 $SELF_DIR/conf/sbcli.py, 无法执行非交互命令: $*" >&2
+        return 1
+    fi
+    # --json/--yes 是 sbcli 的全局开关, 必须在子命令之前;
+    # 用户写在任意位置 (status --json / node add x --yes) 都先提到最前。
+    local -a flags=() rest=()
+    local a
+    for a in "$@"; do
+        case "$a" in
+            --json|--yes) flags+=("$a") ;;
+            *) rest+=("$a") ;;
+        esac
+    done
+    python3 "$SELF_DIR/conf/sbcli.py" "${flags[@]}" "${rest[@]}"
+    return $?
+}
+
 # ---- 服务管理子菜单 ----
 service_menu() {
     while true; do
@@ -51,11 +72,18 @@ service_menu() {
 }
 
 sys_status() {
+    local st ver
+    st=$(systemctl is-active "$SB_SERVICE" 2>/dev/null)
+    [[ -n "$st" ]] || st="unknown"
+    ver=$(sb_current_version 2>/dev/null)
+    [[ -n "$ver" ]] || ver="未安装"
     echo >&2
-    echo "运行状态: $(systemctl is-active "$SB_SERVICE" 2>/dev/null || echo unknown)" >&2
-    echo "内核版本: $(sb_current_version 2>/dev/null || echo 未安装)" >&2
+    echo "运行状态: $st" >&2
+    echo "内核版本: $ver" >&2
     echo "占用端口: $(ss -tuln 2>/dev/null | awk 'NR>1{print $5}' | grep -oE '[0-9]+$' | sort -un | paste -sd, -)" >&2
     echo >&2
+    # status 的退出码必须反映真实状态: inactive/unknown -> 1 (供自动化判断)
+    [[ "$st" == "active" ]]
 }
 
 list_nodes() {
@@ -312,6 +340,34 @@ client_info_menu() {
     echo
 }
 
+# 菜单 11: 不再无脑全协议一键。先说明推荐集与风险, 用户勾选协议后
+# 走 sbcli batch add (非交互引擎, 已存在跳过/CDN 与 nginx 需显式开启);
+# 输入 old 仍可进旧 batch.sh 全协议菜单。
+batch_checkbox_menu() {
+    print_title "勾选协议批量生成"
+    echo -e "${CYAN}推荐集 (回车默认):${RESET} reality,anytls,shadowsocks,snell" >&2
+    echo -e "  直连基础组合: 覆盖 REALITY / AnyTLS / SS-2022 / Snell, 端口与暴露面适中。" >&2
+    echo -e "${YELLOW}风险说明:${RESET}" >&2
+    echo -e "  - 全选 (ALL) 会一次开十余个监听端口, 暴露面与被扫/被封概率都明显上升;" >&2
+    echo -e "  - naive 客户端依赖与内核同目录的 libcronet.so, 缺失时产物连不上;" >&2
+    echo -e "  - CDN 模式会改 Nginx 且节点只听本机, 非交互默认不开, 需显式开启;" >&2
+    echo -e "  - 已存在的协议默认跳过; 覆盖会换端口/凭据, 已发出的分享链接立即失效;" >&2
+    echo -e "  - 自签证书仅支持 pin 的客户端能连, 真证书兼容性最好。" >&2
+    echo -e "可选协议: reality hysteria2 anytls vless shadowsocks tuic vmess trojan naive shadowtls snell" >&2
+    local inp
+    read -r -p "输入协议逗号列表 (回车=推荐集, old=旧全协议菜单, 0=取消): " inp || { echo; return 1; }
+    inp=$(clean_input "$inp")
+    case "$inp" in
+        0) print_warn "已取消"; return 1 ;;
+        old|legacy) run_module batch.sh; return $? ;;
+        "") run_sbcli batch add --recommended; return $? ;;
+        all|ALL) run_sbcli batch add --all --yes; return $? ;;
+    esac
+    inp="${inp// /}"
+    run_sbcli batch add --select "$inp"
+    return $?
+}
+
 add_node_menu() {
     clear
     echo -e "
@@ -327,7 +383,7 @@ ${GREEN}7.${RESET} 添加 VMess 节点 (ws/grpc/h2/tcp + TLS/Reality)
 ${GREEN}8.${RESET} 添加 Trojan 节点 (TCP+Reality [默认])
 ${GREEN}9.${RESET} 添加 NaiveProxy 节点 (HTTP/2)
 ${GREEN}10.${RESET} 添加 ShadowTLS+v3 节点 (内层 SS-2022)
-${GREEN}11.${RESET} 全协议一键生成 (batch · 单端口范围 → 零交互)
+${GREEN}11.${RESET} 勾选协议批量生成 (batch · 先看推荐集与风险, 再勾选; 旧全协议菜单输入 old)
 ${GREEN}12.${RESET} 添加 Snell 节点 (sing-box 原生 v5/v6 · 无 TLS)
 ${RED}13.${RESET} 清空全部节点 (批量删除 + 吊销所有分享链接)
 ${GREEN}0.${RESET} 返回主菜单
@@ -345,7 +401,7 @@ ${GREEN}0.${RESET} 返回主菜单
         8) module=trojan.sh ;;
         9) module=naive.sh ;;
         10) module=shadowtls.sh ;;
-        11) module=batch.sh ;;
+        11) batch_checkbox_menu; return ;;
         12) module=snell.sh ;;
         13) bash "$SELF_DIR/conf/batch.sh" wipe; return ;;
         0) return ;;
@@ -360,7 +416,13 @@ ${GREEN}0.${RESET} 返回主菜单
 }
 
 if [[ -n "${1:-}" ]]; then
-    # CLI 模式（供自动化/其他模块调用）; 各分支透传真实 exit code
+    # CLI 模式（供自动化/其他模块调用）; 各分支透传真实 exit code。
+    # 顶层任何位置带 --json/--yes 都属于非交互接口, 原样转发 sbcli。
+    for _a in "$@"; do
+        case "$_a" in
+            --json|--yes) run_sbcli "$@"; exit $? ;;
+        esac
+    done
     case "$1" in
         init)    init_base ;;
         check)   sb_check ;;
@@ -369,21 +431,41 @@ if [[ -n "${1:-}" ]]; then
         status)  sys_status ;;
         service)
             case "${2:-}" in
-                status) service_status ;;
-                *)      sys_status ;;
+                start)
+                    systemctl start "$SB_SERVICE" && sleep 1
+                    if systemctl is-active "$SB_SERVICE" >/dev/null 2>&1; then
+                        print_ok "$SB_SERVICE 已启动 (active)"; exit 0
+                    fi
+                    print_error "$SB_SERVICE 启动失败 (未进入 active)"
+                    journalctl -u "$SB_SERVICE" -n 10 --no-pager 2>/dev/null | tail -10 >&2
+                    exit 1 ;;
+                stop)
+                    systemctl stop "$SB_SERVICE"
+                    if systemctl is-active "$SB_SERVICE" >/dev/null 2>&1; then
+                        print_error "$SB_SERVICE 停止失败 (仍为 active)"; exit 1
+                    fi
+                    print_ok "$SB_SERVICE 已停止"; exit 0 ;;
+                restart) sb_restart ;;
+                status)  service_status ;;
+                *) echo "用法: $0 service [start|stop|restart|status]" >&2; exit 2 ;;
             esac ;;
         list)    list_configs ;;
+        kernel|config|endpoint) run_sbcli "$@" ;;
         node)
             case "${2:-}" in
                 list)   list_nodes ;;
                 del|delete|rm)
                     shift 2; SB_NONINTERACTIVE=1 SB_BATCH=1 delete_node "$@" ;;
                 add)
+                    # 带额外参数 (端口/证书/开关等) -> 非交互引擎 sbcli;
+                    # 只有协议名时保留旧的模块 add 路径 (环境变量驱动)。
+                    if (( $# > 3 )); then
+                        run_sbcli "$@"; exit $?
+                    fi
                     shift 2
-                    # 非交互: 通过环境变量 SB_BATCH=1 + 模块参数; 默认调用模块 add
                     proto="${1:-}"; shift || true
                     if [[ -z "$proto" ]]; then
-                        echo "用法: $0 node add <proto>  (环境变量驱动, 详见 docs)" >&2
+                        echo "用法: $0 node add <proto> [参数...]  (带参数走 sbcli, 详见 docs)" >&2
                         exit 2
                     fi
                     if [[ -f "$SELF_DIR/conf/$proto.sh" || -f "$SELF_DIR/conf/$proto" ]]; then
@@ -393,9 +475,16 @@ if [[ -n "${1:-}" ]]; then
                     else
                         echo "未知协议模块: $proto" >&2; exit 2
                     fi ;;
-                *)  echo "用法: $0 node [list|add <proto>|del <tag>]" >&2; exit 2 ;;
+                *)  echo "用法: $0 node [list|add <proto> [参数...]|del <tag>]" >&2; exit 2 ;;
             esac ;;
-        batch)   run_module batch.sh "$@" ;;
+        batch)
+            # 旧入口 (无参/deploy/run/wipe/main) 仍走 batch.sh, 且必须 shift
+            # 掉 "batch" 本身, 否则 batch.sh 把它当未知参数; 其余子命令
+            # (add 等) 转发 sbcli batch。
+            case "${2:-}" in
+                ""|deploy|run|wipe|main) shift; run_module batch.sh "$@" ;;
+                *) run_sbcli "$@" ;;
+            esac ;;
         batch-deploy)
             shift
             # 透传协议选择: SB_BATCH_PROTOS="A B C" 或 "ALL"
@@ -410,13 +499,12 @@ if [[ -n "${1:-}" ]]; then
             # batch_main 内的 while-read 循环 (sb_addr6 等) 导致无限循环。
             # 协议子进程仍由 batch.sh 自行设置 SB_BATCH=1。
             run_module batch.sh deploy ;;
-        artifacts|cl)  run_module artifacts.sh "$@" ;;
+        artifacts|cl)  shift; run_module artifacts.sh "$@" ;;
         menu)    while true; do show_menu; done ;;
-        *) echo "用法: sing-box.sh [init|check|reload|restart|status|service status|list|node list|node add <proto>|node del <tag>|batch|batch-deploy [letters...]|artifacts|menu]" >&2 ;;
+        *) echo "用法: sing-box.sh [init|check|reload|restart|status|service start|stop|restart|status|list|node list|node add <proto> [参数...]|node del <tag>|kernel ...|config ...|batch [add ...]|batch-deploy [letters...]|artifacts|menu] [--json] [--yes]" >&2; exit 2 ;;
     esac
     exit $?
 fi
-
 while true; do
     show_menu
 done

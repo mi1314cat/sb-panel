@@ -118,14 +118,18 @@ EOF
     # (菜单3 / all-share URL) 下发的还是旧节点列表。
     declare -F sb_regen_aggregate >/dev/null 2>&1 && sb_regen_aggregate
     gen_mihomo_yaml "$tag"
-    # 实测 (sing-box 1.14.2 官方发布版): naive 出站初始化直接失败
-    #   FATAL initialize outbound[0]: cronet: library not found
-    # 构建标签里只有 with_naive_outbound, 没有 with_cronet —— naive 依赖的
-    # Cronet 库不在官方发布版中。服务端入站可正常启动, 但 sb_client-<tag>.json
-    # 产物用任何 sing-box 客户端都连不上。配置 check 通过不代表客户端可用。
-    print_warn "注意: 本机内核无 with_cronet 构建标签, naive 客户端产物不可用"
-    print_warn "      (实测: initialize outbound: cronet: library not found)"
-    print_warn "      服务端节点正常; 客户端需自行使用带 cronet 的 sing-box 构建"
+    # naive 出站运行时 dlopen 与二进制同目录的 libcronet.so; 缺失时
+    # 初始化直接失败: FATAL initialize outbound[0]: cronet: library not found
+    # 这与构建标签无关 —— 官方发布包自带 libcronet.so, 关键是安装/更新时
+    # 它有没有跟二进制一起落到同目录 (core.sh 已同步处理)。
+    # 服务端入站不依赖它, 缺失只影响 sb_client-<tag>.json 客户端产物。
+    if [[ -f "$(dirname "$SB_BIN")/libcronet.so" ]]; then
+        print_ok "libcronet.so 已与内核同目录 ($(dirname "$SB_BIN")/libcronet.so), naive 客户端产物可用"
+    else
+        print_warn "注意: $(dirname "$SB_BIN")/libcronet.so 缺失, naive 客户端产物将报 cronet: library not found"
+        print_warn "      原因不是构建标签, 是 libcronet.so 没跟二进制一起安装/更新"
+        print_warn "      修复: 菜单 1 更新/重装内核 (core.sh 会同步 libcronet.so); 服务端节点本身正常"
+    fi
 }
 
 list_configs() {

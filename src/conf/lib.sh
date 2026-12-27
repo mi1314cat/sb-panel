@@ -1052,9 +1052,22 @@ sb_ask_fragment() { # <tls_mode> -> SB_FRAGMENT / SB_FRAG_DELAY
 }
 
 # 客户端 TLS 片段 (与 ech 一样用 jq 并进去)
+# 内核 >=1.15 起 fragment 改为字符串枚举 ("segment"), 旧版是布尔 true;
+# 写错形态新内核 check 直接拒。按 SB_BIN 实际版本条件生成,
+# 解析不到版本时退回旧形态 true (兼容面更宽)。
 sb_fragment_json_client() {
     [[ "${SB_FRAGMENT:-}" == "true" ]] || return 0
-    printf '"fragment": true, "fragment_fallback_delay": "%sms"' "${SB_FRAG_DELAY:-$SB_FRAG_DELAY_DEFAULT}"
+    local ver major minor
+    ver=$("$SB_BIN" version 2>/dev/null | head -1 | awk '{print $3}')
+    ver="${ver#v}"
+    major="${ver%%.*}"; minor="${ver#*.}"; minor="${minor%%.*}"
+    minor="${minor%%-*}"
+    if [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] \
+       && (( major > 1 || (major == 1 && minor >= 15) )); then
+        printf '"fragment": "segment", "fragment_fallback_delay": "%sms"' "${SB_FRAG_DELAY:-$SB_FRAG_DELAY_DEFAULT}"
+    else
+        printf '"fragment": true, "fragment_fallback_delay": "%sms"' "${SB_FRAG_DELAY:-$SB_FRAG_DELAY_DEFAULT}"
+    fi
 }
 
 # 分享链接参数 (mihomo 叫 tls-fragment, sing-box 客户端认 fragment/fallback)
@@ -2299,7 +2312,11 @@ write_config() { # write_config <path> <json-string>
         echo "$json" | head -20 >&2
         return 1
     fi
-    echo "$json" | jq . > "$path"
+    if ! echo "$json" | jq . > "$path"; then
+        print_error "写入失败: $path (目录不存在或无权限?)"
+        return 1
+    fi
+    [[ -s "$path" ]] || { print_error "写入失败: $path 为空"; return 1; }
     return 0
 }
 
@@ -2630,6 +2647,15 @@ backup_config() { # backup_config config|kernel|all
   
 
   sb_cdn_autosetup() {
+      # 非交互 (SB_NONINTERACTIVE / SB_BATCH / stdin 非终端) 默认**不改 Nginx**:
+      # 那是用户自己的站点配置, 自动化流程无权默认动它。
+      # 显式 SB_CDN_NGINX_YES=1 才执行; 跳过时说明原因并返回 0 (不是失败)。
+      if [[ "${SB_CDN_NGINX_YES:-}" != "1" ]] \
+         && { [[ -n "${SB_NONINTERACTIVE:-}" || -n "${SB_BATCH:-}" ]] || [[ ! -t 0 ]]; }; then
+          print_warn "非交互模式: 已跳过 Nginx CDN 配置修改 (默认不改用户站点配置)"
+          print_warn "  如需自动配置, 显式设置 SB_CDN_NGINX_YES=1 后重跑, 或到菜单 10 → 1 手动执行"
+          return 0
+      fi
       local d; d="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
       # SELF_DIR = $SB_ROOT, 由 sing-box.sh 定义。协议脚本单独跑时没有它,
       # 而 cdn_auto_insert 内部用它拼 cdn_apply.py 的路径 —— 为空就会
@@ -2718,40 +2744,56 @@ open_port() {
               nft list chain inet filter input >/dev/null 2>&1 || {
                   nft add chain inet filter input '{ type filter hook input priority 0; policy accept; }' 2>/dev/null
               }
-              local proto
+              local proto rc=0
               for proto in tcp udp; do
                   nft list chain inet filter input 2>/dev/null \
                       | grep -qE "${proto} dport ${port} accept.*${SB_NFT_COMMENT}" \
                       || nft add rule inet filter input "$proto" dport "$port" accept \
-                           comment "$SB_NFT_COMMENT" 2>/dev/null
+                           comment "$SB_NFT_COMMENT" 2>/dev/null || rc=1
               done
+              if (( rc )); then
+                  print_warn "nft 放行 $port 失败, 请手动放行 (tcp+udp)"
+                  return 1
+              fi
               print_ok "nft 已放行 $port (tcp+udp)"
               fw_persist_nft
               ;;
           ufw)
-              ufw allow "$port/tcp" >/dev/null 2>&1
-              ufw allow "$port/udp" >/dev/null 2>&1
-              print_ok "ufw 已放行 $port (tcp+udp)"
+              if ufw allow "$port/tcp" >/dev/null 2>&1 && ufw allow "$port/udp" >/dev/null 2>&1; then
+                  print_ok "ufw 已放行 $port (tcp+udp)"
+              else
+                  print_warn "ufw 放行 $port 失败, 请手动放行 (tcp+udp)"
+                  return 1
+              fi
               ;;
           firewalld)
-              firewall-cmd --zone=public --add-port="$port/tcp" --permanent >/dev/null 2>&1
-              firewall-cmd --zone=public --add-port="$port/udp" --permanent >/dev/null 2>&1
-              firewall-cmd --reload >/dev/null 2>&1
-              print_ok "firewalld 已放行 $port (tcp+udp)"
+              if firewall-cmd --zone=public --add-port="$port/tcp" --permanent >/dev/null 2>&1 \
+                 && firewall-cmd --zone=public --add-port="$port/udp" --permanent >/dev/null 2>&1 \
+                 && firewall-cmd --reload >/dev/null 2>&1; then
+                  print_ok "firewalld 已放行 $port (tcp+udp)"
+              else
+                  print_warn "firewalld 放行 $port 失败, 请手动放行 (tcp+udp)"
+                  return 1
+              fi
               ;;
           iptables)
               # 带上 SB-Panel 标记, 规则才可归属 (见 SB_IPT_COMMENT 处说明)。
               # 检查时也带上标记, 免得把用户自己加的同名规则误当成已存在。
               local -a cmt=()
               mapfile -t cmt < <(sb_ipt_cmt_args)
-              if (( ${#cmt[@]} )); then
-                  iptables -C INPUT -p tcp --dport "$port" "${cmt[@]}" -j ACCEPT 2>/dev/null \
-                      || iptables -I INPUT -p tcp --dport "$port" "${cmt[@]}" -j ACCEPT 2>/dev/null
-                  iptables -C INPUT -p udp --dport "$port" "${cmt[@]}" -j ACCEPT 2>/dev/null \
-                      || iptables -I INPUT -p udp --dport "$port" "${cmt[@]}" -j ACCEPT 2>/dev/null
-              else
-                  iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$port" -j ACCEPT
-                  iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport "$port" -j ACCEPT
+              local proto rc=0
+              for proto in tcp udp; do
+                  if (( ${#cmt[@]} )); then
+                      iptables -C INPUT -p "$proto" --dport "$port" "${cmt[@]}" -j ACCEPT 2>/dev/null \
+                          || iptables -I INPUT -p "$proto" --dport "$port" "${cmt[@]}" -j ACCEPT 2>/dev/null || rc=1
+                  else
+                      iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null \
+                          || iptables -I INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || rc=1
+                  fi
+              done
+              if (( rc )); then
+                  print_warn "iptables 放行 $port 失败, 请手动放行 (tcp+udp)"
+                  return 1
               fi
               if (( ${#cmt[@]} )); then
                   print_ok "iptables 已放行 $port (tcp+udp, 已标记 SB-Panel)"
@@ -2761,9 +2803,12 @@ open_port() {
               fi
               ;;
           *)
-              print_warn "未检测到防火墙工具，请手动放行 $port"
+              # 无后端: 如实失败, 绝不打印"已放行"冒充成功。
+              print_warn "未检测到防火墙工具, 未放行 $port, 请手动放行 (tcp+udp)"
+              return 1
               ;;
       esac
+      return 0
   }
 
   # 该端口是否正被 sshd 监听 —— 碰它就等于自断连接
@@ -3301,7 +3346,7 @@ if [[ "${SB_BATCH:-}" == "1" ]]; then
         _SB_BARE_READ_SEQ=$(( _SB_BARE_READ_SEQ + 1 ))
         if (( _SB_BARE_READ_SEQ > ${SB_BATCH_READ_LIMIT:-32} )); then
             print_error "batch 模式连续 ${SB_BATCH_READ_LIMIT:-32} 次空读取 (疑似交互菜单循环). 防止 CPU/磁盘空转 > 事故复盘处置, 强制退出."
-            exit 0
+            exit 1
         fi
         return 0
     }

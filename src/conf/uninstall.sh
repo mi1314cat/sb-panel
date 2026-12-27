@@ -2,7 +2,9 @@
 # ==============================================================
 # uninstall.sh — 卸载 SB-Panel 自身 (不影响 其他服务: xray/mysql/nginx等)
 # 输出先列"将被影响"清单, 再列"绝不触碰"清单, 需人输入 yes 才动
-# 用法: bash conf/uninstall.sh  参数 --force=跳过确认 ; --wipe=一并删除数据目录
+# 用法: bash conf/uninstall.sh  参数 --force / --wipe (同义: 免全部确认,
+#       停服务+清防火墙+Nginx CDN 片段+删除数据目录); 无参进菜单逐项确认。
+# 退出码: 0 成功 / 1 取消或删除失败 / 2 参数错误
 # ==============================================================
 set -u
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"     # $SB_ROOT
@@ -13,6 +15,7 @@ SB_ROOT="${SB_ROOT:-$SELF_DIR}"
 # 注意: 公共基础服务 proxy-share-service **不**在这里 —— 它是 M/SB/X 共用的,
 # 卸载 SB 绝不能把它带走。
 SERVICES=(sing-box.service sing-box-share.service)
+FORCE="${FORCE:-0}"
 
 # 本文件由 run_module 以独立 bash 进程执行, **不会**继承主脚本 source 的
 # lib.sh —— 下面这些 print_* 是本文件自己定义的。同理 fw_detect_backend
@@ -117,8 +120,12 @@ clean_fw() {
     # 于是几乎每次都会被判成"已取消", 然后流程继续往下删 $SB_ROOT ——
     # 防火墙规则留成孤儿, 而判断归属要读的 config/*.json 已经被删光,
     # 之后再也无法清理。
-    local a
-    read -r -p "确认删除这些防火墙规则? [y/N]: " a
+    local a=""
+    if [[ "${FORCE:-0}" == "1" ]]; then
+        a="yes"
+    else
+        read -r -p "确认删除这些防火墙规则? [y/N]: " a
+    fi
     case "$(echo "$a" | tr A-Z a-z)" in
         y*|yes*) ;;
         *) print_warn "已取消, 未修改防火墙"
@@ -178,9 +185,15 @@ clean_fw() {
 }
 
 do_uninstall() {
+    local fail=0
     show_impact
-    read -r -p "确认执行完整卸载? 输入 yes 继续: [不存在默认输入] " a
-    [[ "$(echo "$a"|tr A-Z a-z)" == "yes" ]] || { print_warn "已取消"; return 1; }
+    if [[ "${FORCE:-0}" == "1" ]]; then
+        print_warn "--force/--wipe: 免确认执行完整卸载 (含删除 $SB_ROOT)"
+    else
+        local a
+        read -r -p "确认执行完整卸载? 输入 yes 继续: [不存在默认输入] " a
+        [[ "$(echo "$a"|tr A-Z a-z)" == "yes" ]] || { print_warn "已取消"; return 1; }
+    fi
     # 兜底: 公共基础服务被 M/SB/X 共用, 删了会连带打断另外两个内核已经
     # 发出去的链接。它**不该**出现在 SERVICES 里, 但万一被谁改进去,
     # 这里直接跳过 —— 卸载是破坏性操作, 多一道闸门比少一道好。
@@ -191,15 +204,17 @@ do_uninstall() {
             continue
         fi
         systemctl stop "$s" 2>/dev/null || true
-        systemctl disable "$s" 2>/dev/null
-        rm -f "/etc/systemd/system/$s"
+        systemctl disable "$s" 2>/dev/null || true
+        rm -f "/etc/systemd/system/$s" || { print_err "删除失败: /etc/systemd/system/$s"; fail=1; }
     done
-    systemctl daemon-reload
+    systemctl daemon-reload 2>/dev/null || true
     print_ok "systemd 单元已清除"
     # 防火墙清理必须在删除目录之前 —— 它要读 config/*.json 判断端口归属
-    read -r -p "是否一并清理防火墙规则 (只删 sing-box 配置中确认属于本面板的端口)? [y/N]: " f
+    local f=""
+    if [[ "${FORCE:-0}" == "1" ]]; then f="y"
+    else read -r -p "是否一并清理防火墙规则 (只删 sing-box 配置中确认属于本面板的端口)? [y/N]: " f; fi
     case "$(echo "$f"|tr A-Z a-z)" in
-        y*|yes*) clean_fw || true ;;
+        y*|yes*) clean_fw || { (( ${#SB_FW_ORPHANS[@]} )) || fail=1; } ;;
         *) print_warn "保留防火墙规则 (可手动: ufw status 查看)"
            SB_FW_ORPHANS=() ;;
     esac
@@ -210,12 +225,13 @@ do_uninstall() {
         print_warn "警告: 以下 ${#SB_FW_ORPHANS[@]} 个端口的防火墙规则会被永久留下"
         printf "    %s\n" "${SB_FW_ORPHANS[@]}" >&2
         print_warn "删除 $SB_ROOT 后, 面板将无法再判断这些规则是否属于自己"
-        local ow
-        read -r -p "仍要继续卸载 (留下这些孤儿规则)? [y/N]: " ow
+        local ow=""
+        if [[ "${FORCE:-0}" == "1" ]]; then ow="y"
+        else read -r -p "仍要继续卸载 (留下这些孤儿规则)? [y/N]: " ow; fi
         case "$(echo "$ow" | tr A-Z a-z)" in
             y*|yes*) ;;
             *) print_warn "已中止卸载 (防火墙规则与 $SB_ROOT 均保持原样)"
-               return 0 ;;
+               return 1 ;;
         esac
     fi
     # Nginx 里的 CDN 片段必须单独问。
@@ -243,25 +259,52 @@ do_uninstall() {
         done < <(cdn_config_roots 2>/dev/null)
     fi
     if (( _has_cdn )); then
-        read -r -p "是否一并移除 Nginx 里 SB-Panel 插入的 CDN 配置? [Y/n]: " n
+        local n=""
+        if [[ "${FORCE:-0}" == "1" ]]; then n="y"
+        else read -r -p "是否一并移除 Nginx 里 SB-Panel 插入的 CDN 配置? [Y/n]: " n; fi
         case "$(echo "$n" | tr A-Z a-z)" in
             n*) print_warn "保留 Nginx CDN 配置 (可稍后用菜单 10 → 7 移除)" ;;
-            *)  bash "$SELF_DIR/conf/cdn.sh" remove >/dev/null 2>&1 \
-                    && print_ok "Nginx CDN 配置已移除" \
-                    || print_warn "自动移除失败, 请用菜单 10 → 7 手动移除" ;;
+            *)  if bash "$SELF_DIR/conf/cdn.sh" remove >/dev/null 2>&1; then
+                    print_ok "Nginx CDN 配置已移除"
+                else
+                    print_err "自动移除 Nginx CDN 配置失败, 请用菜单 10 → 7 手动移除"
+                    fail=1
+                fi ;;
         esac
     fi
-    read -r -p "是否删除 $SB_ROOT 目录 (含全部节点配置/备份)? [y/N]: " b
+    local b=""
+    if [[ "${FORCE:-0}" == "1" ]]; then b="y"
+    else read -r -p "是否删除 $SB_ROOT 目录 (含全部节点配置/备份)? [y/N]: " b; fi
     case "$(echo "$b"|tr A-Z a-z)" in
-        y*|yes*) rm -rf "$SB_ROOT" && print_ok "已删除 $SB_ROOT" ;;
+        y*|yes*)
+            if [[ -z "$SB_ROOT" || "$SB_ROOT" == "/" ]]; then
+                print_err "拒绝删除危险路径: '${SB_ROOT:-<空>}'"; fail=1
+            elif rm -rf "$SB_ROOT"; then
+                print_ok "已删除 $SB_ROOT"
+            else
+                print_err "删除失败: $SB_ROOT"; fail=1
+            fi ;;
         *) print_warn "保留: $SB_ROOT (可手动恢复)" ;;
     esac
     echo
+    if (( fail )); then
+        print_err "SB-Panel 服务端卸载未完全成功 (见上), 请手工处理残留"
+        return 1
+    fi
     print_ok "SB-Panel 服务端卸载完成 (其他服务未受影响)"
+    return 0
 }
 
-# CLI
-[[ "${1:-}" == "--force" ]] && { FORCE=1; do_uninstall; exit $?; }
+# CLI: --force 与 --wipe 同义 (免全部确认 + 删除数据目录)
+for _arg in "$@"; do
+    case "$_arg" in
+        --force|--wipe) FORCE=1 ;;
+        *) echo "用法: uninstall.sh [--force|--wipe]" >&2; exit 2 ;;
+    esac
+done
+if [[ "$FORCE" == "1" ]]; then
+    do_uninstall; exit $?
+fi
 menu() {
     print_title "SB-Panel 卸载/服务清理"
     echo "1) 卸载 SB-Panel (停 sing-box/share, 不碰其它服务)" >&2
@@ -269,10 +312,11 @@ menu() {
     echo "0) 返回" >&2
     read -r -p "选择: " c
     case "$(echo "$c"|tr A-Z a-z)" in
-        1) do_uninstall ;;
+        1) do_uninstall; return $? ;;
         2) systemctl stop sing-box sing-box-share 2>/dev/null; print_ok "服务已停止 (配置未动)" ;;
-        0) exit 0 ;;
-        *) print_err "无效选择" ;;
+        0) return 0 ;;
+        *) print_err "无效选择"; return 2 ;;
     esac
 }
 menu
+exit $?

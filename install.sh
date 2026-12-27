@@ -88,6 +88,7 @@ sb_pick_proxy() { # 安装时让用户选下载通道; 默认直连
     sb_proxy_scan
     (( ${#SB_PROXY_CANDS[@]} == 0 )) && return 0   # 没代理 -> 静默直连
     # 非交互: 静默直连
+    [[ -n "${SB_NONINTERACTIVE:-}" ]] && return 0
     [[ -t 0 ]] || return 0
     warn "检测到本机可用代理 (内核/UI 将从 GitHub 下载):"
     local i c
@@ -381,6 +382,10 @@ EOF
     ok "Sing-box 安装完成"
     echo "  版本: $(server_ver)  路径: $SRV_ROOT"
     echo "--------------------------------"
+    if [[ -n "${SB_NONINTERACTIVE:-}" ]]; then
+        ok "非交互安装完成, 不进入面板 (退出码 0)"
+        return 0
+    fi
     read -r -p "按回车进入管理面板..." _
     SB_ROOT="$SRV_ROOT" bash "$SRV_ROOT/sing-box.sh"
 }
@@ -443,6 +448,10 @@ do_client() {
     [[ -f "$CLI_ROOT/ui/index.html" ]] && printf "  Web UI:     http://%s:%s/ui/  (密钥见面板 11 项)\n" "$chost" "$cport"
     echo "--------------------------------"
     ok "客户端安装完成"
+    if [[ -n "${SB_NONINTERACTIVE:-}" ]]; then
+        ok "非交互安装完成, 不进入面板 (退出码 0)"
+        return 0
+    fi
     read -r -p "按回车进入管理面板..." _
     CLIENT_ROOT="$CLI_ROOT" bash /usr/local/bin/sb-client
 }
@@ -468,9 +477,35 @@ existing() {
     SB_ROOT="$SRV_ROOT" bash "$SRV_ROOT/sing-box.sh"
 }
 
+# ---- 参数解析 (必须在"已装 active 直接进面板"之前, 否则参数被忽略) ----
+# 用法: install.sh [server|client|1|2|0] [--noninteractive]
+#       SB_NONINTERACTIVE=1 install.sh server   (装完退出 0, 不进面板)
+MODE=""
+for _arg in "$@"; do
+    case "$_arg" in
+        --noninteractive) SB_NONINTERACTIVE=1 ;;
+        server|client|1|2|0)
+            if [[ -n "$MODE" ]]; then err "参数冲突: $MODE 与 $_arg"; exit 2; fi
+            MODE="$_arg" ;;
+        *) err "未知参数: $_arg (用法: install.sh [server|client] [--noninteractive])"; exit 2 ;;
+    esac
+done
+export SB_NONINTERACTIVE="${SB_NONINTERACTIVE:-}"
+[[ "$MODE" == "0" ]] && exit 0
+
 if [[ -d /run/systemd/system ]] && systemctl is-active sing-box >/dev/null 2>&1 \
    && [[ -x "$SRV_ROOT/sing-box.sh" ]]; then
-    existing; exit $?
+    # 已装且 active: 没给模式才走"更新+进面板"; 给了 server/client 必须
+    # 真执行对应安装/更新, 不能忽略参数直接进面板。
+    if [[ -z "$MODE" ]]; then
+        if [[ -n "${SB_NONINTERACTIVE:-}" ]]; then
+            status_block
+            ok "已安装且服务 active, 非交互模式不进入面板"
+            exit 0
+        fi
+        existing; exit $?
+    fi
+    info "已检测到运行中的 sing-box, 按参数执行: $MODE"
 fi
 
 deps_check || exit 1
@@ -478,8 +513,11 @@ fetch
 frc=$?
 if [[ $frc -ne 0 && $frc -ne 10 ]]; then exit 1; fi
 
-MODE="${1:-}"
 if [[ -z "$MODE" ]]; then
+    if [[ -n "${SB_NONINTERACTIVE:-}" ]]; then
+        err "非交互模式必须指定 server 或 client (用法: install.sh server --noninteractive)"
+        exit 2
+    fi
     clear
     echo -e "${GREEN}sing-box 一键管理${PLAIN}"
     echo "----------------------"
@@ -493,5 +531,6 @@ case "$MODE" in
     1|server) do_server ;;
     2|client) do_client ;;
     0) exit 0 ;;
-    *) err "无效选项 $MODE"; exit 1 ;;
+    *) err "无效选项 $MODE"; exit 2 ;;
 esac
+exit $?

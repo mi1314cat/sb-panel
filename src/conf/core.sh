@@ -17,6 +17,10 @@ SB_BIN="${SB_BIN:-$SB_ROOT/sing-box}"
 SB_SERVICE="${SB_SERVICE:-sing-box}"
 SB_OUT_DIR="${SB_OUT_DIR:-$SB_ROOT/out}"
 SB_REPO_API="${SB_REPO_API:-https://api.github.com/repos/SagerNet/sing-box}"
+# naive 出站靠与二进制同目录的 libcronet.so (运行时 dlopen), 不是构建标签。
+# 下载/更新/回退必须让它与二进制同版本同步, 否则 naive 产物报
+# "cronet: library not found" 或加载到旧版库。
+SB_LIBCRONET="${SB_LIBCRONET:-$(dirname "$SB_BIN")/libcronet.so}"
 
 RED="\e[31m"; GREEN="\e[32m"; YELLOW="\e[33m"; CYAN="\e[96m"; MAGENTA="\e[95m"; BOLD="\e[1m"; RESET="\e[0m" # shellcheck disable=SC2034
 print_info()  { printf "${CYAN}[Info]${RESET} %s\n" "$1" >&2; }
@@ -51,13 +55,26 @@ sb_latest_pre() { # 最新（含 pre-release）—— 仅 --pre 用
 }
 
 core_status() {
-    print_info "当前版本:   $(sb_current_version 2>/dev/null || echo 未安装)"
-    print_info "最新 stable: $(sb_latest_version 2>/dev/null || echo 查询失败)"
-    if [[ "$(sb_current_version 2>/dev/null)" == "$(sb_latest_version 2>/dev/null)" ]]; then
+    local cur latest
+    cur=$(sb_current_version 2>/dev/null)
+    if [[ -z "$cur" ]]; then
+        print_error "当前版本: 未安装 (未找到可执行的 $SB_BIN)"
+        return 1
+    fi
+    print_info "当前版本:   $cur"
+    latest=$(sb_latest_version 2>/dev/null)
+    if [[ -z "$latest" ]]; then
+        # 查询为空绝不能误报"已是最新" —— 那会让自动化以为无需更新。
+        print_error "最新 stable: 查询失败 (网络/API), 无法判断是否最新"
+        return 1
+    fi
+    print_info "最新 stable: $latest"
+    if [[ "$cur" == "$latest" ]]; then
         print_ok "已与最新 stable 一致"
     else
         print_warn "有新稳定版可用（core.sh update 手动更新）"
     fi
+    return 0
 }
 
 # ---- 下载 + 校验 + 安装（事务）----
@@ -71,17 +88,25 @@ download_singbox() { # download_singbox <version> <tmpdir>
     tar -xzf "$tmp/sb.tar.gz" -C "$tmp" || { print_error "解压失败"; return 1; }
     [[ -x "$tmp/sing-box-${ver}-linux-${arch}/sing-box" ]] || { print_error "包内未找到 sing-box 二进制"; return 1; }
     mv "$tmp/sing-box-${ver}-linux-${arch}/sing-box" "$tmp/sing-box-new"
+    # libcronet.so 必须与二进制同目录保留 (naive 出站 dlopen 它);
+    # 放在 $tmp 根下与 sing-box-new 相邻, 预检 check 时也能加载到。
+    if [[ -f "$tmp/sing-box-${ver}-linux-${arch}/libcronet.so" ]]; then
+        mv "$tmp/sing-box-${ver}-linux-${arch}/libcronet.so" "$tmp/libcronet.so"
+        print_info "包内含 libcronet.so, 将与二进制同目录安装"
+    else
+        print_warn "包内无 libcronet.so: naive 客户端产物将不可用 (服务端入站不受影响)"
+    fi
     return 0
 }
 
 do_install() { # do_install <version>
-    local ver="$1" tmp bak
+    local ver="$1" tmp bak="" bak_lib="" was_active=0
     [[ -n "$ver" ]] || { print_error "缺少版本号"; return 1; }
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' RETURN
     download_singbox "$ver" "$tmp" || return 1
 
-    mkdir -p "$SB_ROOT" "$SB_CONFIG_DIR" "$SB_OUT_DIR"
+    mkdir -p "$SB_ROOT" "$SB_CONFIG_DIR" "$SB_OUT_DIR" "$(dirname "$SB_BIN")"
     chmod +x "$tmp/sing-box-new"
 
     # 新内核对现有配置 check（若已有配置）
@@ -95,22 +120,60 @@ do_install() { # do_install <version>
         print_ok "新内核 $ver 可正常加载现有配置"
     fi
 
+    systemctl is-active "$SB_SERVICE" >/dev/null 2>&1 && was_active=1
     if [[ -f "$SB_BIN" ]]; then
         bak="$SB_ROOT/.sing-box.$(date +%s).bak"
         mv "$SB_BIN" "$bak"
     fi
+    if [[ -f "$SB_LIBCRONET" ]]; then
+        bak_lib="$SB_ROOT/.libcronet.$(date +%s).bak"
+        mv "$SB_LIBCRONET" "$bak_lib"
+    fi
     mv "$tmp/sing-box-new" "$SB_BIN"
     chmod 755 "$SB_BIN"
-    if ! "$SB_BIN" version >/dev/null 2>&1; then
+    # lib 与二进制同步: 新包有就装新包的, 没有就不留旧版库冒充。
+    if [[ -f "$tmp/libcronet.so" ]]; then
+        mv "$tmp/libcronet.so" "$SB_LIBCRONET"
+        chmod 755 "$SB_LIBCRONET"
+    fi
+    rollback_install() {
+        systemctl stop "$SB_SERVICE" 2>/dev/null || true
+        rm -f "$SB_BIN" "$SB_LIBCRONET"
         [[ -n "$bak" ]] && mv "$bak" "$SB_BIN"
-        print_error "新二进制无法执行，已回滚"
+        [[ -n "$bak_lib" ]] && mv "$bak_lib" "$SB_LIBCRONET"
+        if (( was_active )); then
+            systemctl start "$SB_SERVICE" 2>/dev/null || true
+            sleep 1
+            systemctl is-active "$SB_SERVICE" >/dev/null 2>&1 \
+                && print_ok "已回滚旧内核+libcronet, 服务恢复运行" \
+                || print_error "回滚后服务仍异常, 请手工检查 journalctl -u $SB_SERVICE"
+        fi
+    }
+    if ! "$SB_BIN" version >/dev/null 2>&1; then
+        print_error "新二进制无法执行，已回滚旧内核+libcronet"
+        rollback_install
         return 1
     fi
+    # 原来在跑就必须 restart 并验活: 只换文件不重启, 运行的还是旧进程,
+    # 却报"安装完成"是假成功; 验活失败回滚旧 bin+lib。
+    if (( was_active )); then
+        systemctl restart "$SB_SERVICE" 2>/dev/null || true
+        sleep 1
+        if ! systemctl is-active "$SB_SERVICE" >/dev/null 2>&1; then
+            print_error "新内核 $ver 重启后未进入 active, 回滚旧内核+libcronet"
+            journalctl -u "$SB_SERVICE" -n 10 --no-pager 2>/dev/null | tail -10 >&2
+            rollback_install
+            return 1
+        fi
+        print_ok "服务已重启并验活 (active)"
+    fi
     [[ -n "$bak" ]] && rm -f "$bak"
+    [[ -n "$bak_lib" ]] && rm -f "$bak_lib"
     print_ok "sing-box $ver 安装完成 → $SB_BIN"
     if [[ -z "$(ls "$SB_CONFIG_DIR"/*.json 2>/dev/null)" ]]; then
         print_warn "首次安装：回到主菜单执行『初始化基础配置』生成 00-log.json 等"
     fi
+    return 0
 }
 
 # ---- service 安装（仅一次骨架）----
@@ -154,8 +217,9 @@ do_update() {
     download_singbox "$latest" "$tmp" || return 1
     chmod +x "$tmp/sing-box-new"
 
-    # 备份
+    # 备份 (二进制 + libcronet.so 一起, 回退必须成对)
     if [[ -f "$SB_BIN" ]]; then cp -a "$SB_BIN" "$tmp/sing-box-old"; fi
+    if [[ -f "$SB_LIBCRONET" ]]; then cp -a "$SB_LIBCRONET" "$tmp/libcronet-old.so"; fi
 
     # 新内核配置检查
     if ls "$SB_CONFIG_DIR"/*.json >/dev/null 2>&1; then
@@ -168,19 +232,41 @@ do_update() {
         print_ok "预检通过：新内核可加载现有配置"
     fi
 
-    systemctl stop "$SB_SERVICE" 2>/dev/null || true
+    local was_active=0
+    systemctl is-active "$SB_SERVICE" >/dev/null 2>&1 && was_active=1
+    (( was_active )) && { systemctl stop "$SB_SERVICE" 2>/dev/null || true; }
     mv "$SB_BIN" "$SB_BIN.old.$$" 2>/dev/null || true
+    [[ -f "$SB_LIBCRONET" ]] && mv "$SB_LIBCRONET" "$SB_LIBCRONET.old.$$" 2>/dev/null || true
     mv "$tmp/sing-box-new" "$SB_BIN"; chmod 755 "$SB_BIN"
+    # lib 与二进制同步: 新包有 libcronet.so 就装它, 没有就不留旧库。
+    if [[ -f "$tmp/libcronet.so" ]]; then
+        mv "$tmp/libcronet.so" "$SB_LIBCRONET"; chmod 755 "$SB_LIBCRONET"
+    fi
+    if ! "$SB_BIN" version >/dev/null 2>&1; then
+        print_error "新二进制无法执行，回滚到 $cur"
+        rm -f "$SB_BIN" "$SB_LIBCRONET"
+        mv "$SB_BIN.old.$$" "$SB_BIN" 2>/dev/null || true
+        [[ -f "$SB_LIBCRONET.old.$$" ]] && mv "$SB_LIBCRONET.old.$$" "$SB_LIBCRONET"
+        (( was_active )) && { systemctl start "$SB_SERVICE" 2>/dev/null || true; }
+        return 1
+    fi
+    if (( ! was_active )); then
+        rm -f "$SB_BIN.old.$$" "$SB_LIBCRONET.old.$$"
+        print_ok "更新完成: $cur → $latest (服务原本未运行, 未擅自启动)"
+        return 0
+    fi
     systemctl start "$SB_SERVICE" 2>/dev/null || true
     sleep 1
     if systemctl is-active "$SB_SERVICE" >/dev/null 2>&1; then
-        rm -f "$SB_BIN.old.$$"
+        rm -f "$SB_BIN.old.$$" "$SB_LIBCRONET.old.$$"
         print_ok "更新完成: $cur → $latest"
     else
-        print_error "新版本启动失败，回滚到 $cur"
+        print_error "新版本启动失败，回滚到 $cur (旧内核+libcronet 成对恢复)"
         journalctl -u "$SB_SERVICE" -n 10 --no-pager | tail -10 >&2
         systemctl stop "$SB_SERVICE" 2>/dev/null || true
+        rm -f "$SB_BIN" "$SB_LIBCRONET"
         mv "$SB_BIN.old.$$" "$SB_BIN" 2>/dev/null || true
+        [[ -f "$SB_LIBCRONET.old.$$" ]] && mv "$SB_LIBCRONET.old.$$" "$SB_LIBCRONET"
         systemctl start "$SB_SERVICE" 2>/dev/null || true
         sleep 1
         systemctl is-active "$SB_SERVICE" >/dev/null 2>&1 \
@@ -210,7 +296,7 @@ do_uninstall() {
     systemctl disable "$SB_SERVICE" 2>/dev/null || true
     rm -f /etc/systemd/system/sing-box.service
     systemctl daemon-reload
-    rm -f "$SB_BIN"
+    rm -f "$SB_BIN" "$SB_LIBCRONET"
     print_ok "已卸载内核与 service。配置保留于 $SB_ROOT/config（手动确认后可删除）"
 }
 
@@ -222,18 +308,22 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             ver="${2:-$(sb_latest_version)}"
             ver="${ver#v}"
             if [[ -z "$ver" ]]; then print_error "无法查询最新版本 (API/网络), 请稍后重试或手动指定: core.sh install 1.12.0"; exit 1; fi
-            if [[ -n "$ver" ]]; then
-                do_install "$ver"
-                if [[ ! -f /etc/systemd/system/sing-box.service ]]; then
-                    install_service
-                fi
+            do_install "$ver" || exit $?
+            if [[ ! -f /etc/systemd/system/sing-box.service ]]; then
+                install_service || exit $?
             fi
             ;;
-        install-pre) ver="$(sb_latest_pre)"; [[ -n "$ver" ]] && { do_install "$ver"; [[ -f /etc/systemd/system/sing-box.service ]] || install_service; } ;;
+        install-pre)
+            ver="$(sb_latest_pre)"
+            if [[ -z "$ver" ]]; then print_error "无法查询最新 pre-release 版本 (API/网络)"; exit 1; fi
+            do_install "$ver" || exit $?
+            [[ -f /etc/systemd/system/sing-box.service ]] || install_service || exit $?
+            ;;
         update)      do_update ;;
         status)      core_status ;;
         service)     install_service ;;
         uninstall)   do_uninstall ;;
-        *)           core_status ;;
+        *) echo "用法: core.sh [install [版本]|install-pre|update|status|service|uninstall]" >&2; exit 2 ;;
     esac
+    exit $?
 fi

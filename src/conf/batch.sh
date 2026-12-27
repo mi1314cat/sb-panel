@@ -234,7 +234,7 @@ batch_select_protocols() {
                 *)
                     local idx; idx=$(batch_proto_index "$tok")
                     if [[ "$idx" == "-1" ]]; then
-                        print_error "无效协议/选项: $tok" >&2; return 1
+                        print_error "无效协议/选项: $tok" >&2; return 2
                     fi
                     BATCH_SELECTED_PROTOS+=("${BATCH_PROTO_NAMES[$idx]}")
                     ;;
@@ -250,7 +250,7 @@ batch_select_protocols() {
         done
         BATCH_SELECTED_PROTOS=("${uniq[@]}")
         if (( ${#BATCH_SELECTED_PROTOS[@]} == 0 )); then
-            print_error "未选择任何协议" >&2; return 1
+            print_error "未选择任何协议" >&2; return 2
         fi
         print_ok "批量部署协议: ${BATCH_SELECTED_PROTOS[*]}" >&2
         return 0
@@ -333,7 +333,13 @@ batch_main() {
     init_base >/dev/null 2>&1 || true
 
     # --- 协议选择 (批量部署) ---
-    batch_select_protocols || { print_warn "已取消批量部署"; return 0; }
+    local _sel_rc=0
+    batch_select_protocols || _sel_rc=$?
+    if (( _sel_rc != 0 )); then
+        # 无效协议选择 = 参数错误 (2), 交互取消 = 1; 都不能转成 0 冒充成功。
+        if (( _sel_rc == 2 )); then print_error "协议选择无效, 未部署任何协议"; return 2; fi
+        print_warn "已取消批量部署"; return 1
+    fi
     local -a DEPLOY_PROTOS=("${BATCH_SELECTED_PROTOS[@]}")
 
     # 快速生成 (菜单 2 / 3): 除**端口范围**外一律走默认, 不逐项问。
@@ -459,8 +465,10 @@ batch_main() {
       # --- 第四次交互: CDN 策略 ---
       # 能走 CDN 的协议: vless / vmess / trojan (传输 ws/grpc/http/httpupgrade + 真证书)。
       # 其余协议是原生 TCP/UDP 或专用协议, Cloudflare 代理不了, 只能直连。
-      # 这里默认开启: 反正只有这两个协议受影响, 开不开都由协议本身决定,
-      # 不需要为"不支持 CDN 的协议"单独做任何事。
+      # 交互时默认开启并可改; 但非交互 (SB_NONINTERACTIVE / 快速模式)
+      # 默认**关**: CDN 会改节点监听与客户端地址, 自动化不能默认替用户开,
+      # 只有显式 SB_BATCH_CDN=1 才开 (域名可用 SB_BATCH_CDN_DOMAIN 预置)。
+      local _cdn_preset="${SB_BATCH_CDN:-0}" _cdn_preset_domain="${SB_BATCH_CDN_DOMAIN:-}"
       local SB_BATCH_CDN=0 SB_BATCH_CDN_DOMAIN=""
       if sb_scan_certs >/dev/null 2>&1; then
           local cdn_dom cdn_first
@@ -468,17 +476,28 @@ batch_main() {
           cdn_dom=$(extract_cert_domain "$cdn_first")
           echo >&2
           print_info "检测到 ${#sb_FOUND_CERTS[@]} 张真证书 (可用于 CDN 回源)"
-          printf "  CDN 模式: 1) vless/vmess 自动走 CDN (推荐)  2) 全部直连 [默认 1]: " >&2
-          if [[ -z "${SB_BATCH_QUICK:-}" ]]; then
+          if [[ -n "${SB_NONINTERACTIVE:-}" || -n "${SB_BATCH_QUICK:-}" ]]; then
+              if [[ "$_cdn_preset" == "1" ]]; then
+                  SB_BATCH_CDN=1
+                  SB_BATCH_CDN_DOMAIN="${_cdn_preset_domain:-$cdn_dom}"
+                  print_ok "非交互 CDN: 已按 SB_BATCH_CDN=1 启用 (域名 $SB_BATCH_CDN_DOMAIN)"
+              else
+                  print_info "非交互 CDN: 默认关闭 (全部直连; 需要时设 SB_BATCH_CDN=1)"
+              fi
+          else
+              printf "  CDN 模式: 1) vless/vmess 自动走 CDN (推荐)  2) 全部直连 [默认 1]: " >&2
               read -r -p "  " rc 2>/dev/null
+              rc=$(clean_input "${rc:-}")
+              [[ "$rc" == "2" ]] || { SB_BATCH_CDN=1; SB_BATCH_CDN_DOMAIN="$cdn_dom"; }
           fi
-          rc=$(clean_input "${rc:-}")
-          [[ "$rc" == "2" ]] || { SB_BATCH_CDN=1; SB_BATCH_CDN_DOMAIN="$cdn_dom"; }
           if (( SB_BATCH_CDN )); then
               # ② 选了真证书 -> CDN 直接沿用同一张, 不必再问
               if [[ "$SB_BATCH_CERT" == "real" && -n "$SB_BATCH_CERT_DOMAIN" ]]; then
                   SB_BATCH_CDN_DOMAIN="$SB_BATCH_CERT_DOMAIN"
                   print_ok "已启用 CDN: 沿用②选的证书 $SB_BATCH_CDN_DOMAIN"
+              elif [[ -n "${SB_NONINTERACTIVE:-}" || -n "${SB_BATCH_QUICK:-}" ]]; then
+                  # 非交互不提问选证书: 沿用预置/首张真证书域名 (上面已定)。
+                  print_ok "CDN 使用证书: $SB_BATCH_CDN_DOMAIN"
               else
                   # ② 选了自签 -> 自签证书 Cloudflare 一律拒绝回源,
                   # 必须单独挑一张 CA 可信证书, 这里列出来让用户选
@@ -787,6 +806,7 @@ batch_main() {
             printf "%b[生成]%b Reality 变体\n" "$GREEN" "$RESET" >&2
         else
             printf "%b[失败]%b (详见 /tmp/batch-%s-v.log)\n" "$RED" "$RESET" "$vp" >&2
+            fail_list+=("${vp}-reality-variant")
         fi
     done
 
@@ -839,6 +859,7 @@ batch_main() {
                     cdn_done=$((cdn_done + 1))
                 else
                     printf "%b[失败]%b (详见 /tmp/batch-%s-%s.log)\n" "$RED" "$RESET" "$cdp" "$cdt" >&2
+                    fail_list+=("${cdp}-${cdt}-cdn-variant")
                 fi
             done
         done
@@ -861,7 +882,7 @@ batch_main() {
 
     # --- 一次统一 reload ---
     unset SB_NO_RELOAD
-    sb_reload
+    sb_reload || fail_list+=("service-reload")
     unset SB_BATCH
 
     # --- CDN 汇总 ---
@@ -935,19 +956,36 @@ batch_main() {
     # --- 分享链接统一输出 (复用 share.sh) ---
     echo >&2
     printf "${CYAN}════ 分享链接 ════${RESET}\n" >&2
-    bash "$SELF_DIR/conf/share.sh" create-all </dev/null 2>&1 | grep -E "http://|已创建" | tail -2 >&2 || true
+    local _share_rc=0
+    bash "$SELF_DIR/conf/share.sh" create-all </dev/null >/tmp/batch-share.log 2>&1 || _share_rc=$?
+    grep -E "http://|已创建" /tmp/batch-share.log 2>/dev/null | tail -2 >&2 || true
+    if (( _share_rc != 0 )); then
+        print_error "分享链接生成失败 (详见 /tmp/batch-share.log)"
+        fail_list+=("share-create-all")
+    fi
 
     show_service
-      show_service
-      
+
       # CDN 节点生成完就把 nginx 配好。之前这里只打印一句"请到菜单 10 → 1",
       # 节点的 server 已经是 CDN 域名, 而 nginx 里没有对应 location,
       # 节点连不上, 用户却只能自己再走一遍菜单才知道该做什么。
-      sb_cdn_autosetup
-      print_ok "全协议一键生成 流程结束"
+      # (非交互时 lib.sh 默认跳过改 Nginx 并返回 0, 不计失败。)
+      if ! sb_cdn_autosetup; then
+          print_error "Nginx CDN 配置失败"
+          fail_list+=("cdn-nginx-autosetup")
+      fi
       if (( ${#fail_list[@]} > 0 )); then
+          printf "%b失败(需检查):%b %s\n" "$RED" "$RESET" "${fail_list[*]}" >&2
+          # 部分成功 = 5 (有节点建成/已存在, 但有环节失败);
+          # 全部失败 = 1。两者都不能是 0。
+          if (( ${#ok_list[@]} + ${#skip_list[@]} > 0 )); then
+              print_warn "批量生成部分失败 (退出码 5): 成功 ${#ok_list[@]} 跳过 ${#skip_list[@]} 失败 ${#fail_list[@]}"
+              return 5
+          fi
+          print_error "批量生成全部失败"
           return 1
       fi
+      print_ok "全协议一键生成 流程结束"
       return 0
 }
 
@@ -988,16 +1026,21 @@ main() {
 
 # CLI 派发: batch.sh wipe  (供 sing-box.sh 菜单直接调用)
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    if (( $# > 1 )); then
+        echo "用法: batch.sh [wipe|main|deploy|run]" >&2; exit 2
+    fi
     case "${1:-}" in
         wipe)    wipe_all_nodes ;;
         main)    main ;;
         deploy)  batch_main ;;
         run)     batch_main ;;
-        *)       # 非交互/无参数时直接跑 batch_main, 避免菜单循环
+        "")      # 非交互/无参数时直接跑 batch_main, 避免菜单循环
             if [[ -n "${SB_BATCH_PROTOS:-}" || -n "${SB_NONINTERACTIVE:-}" ]]; then
                 batch_main
             else
                 main
             fi ;;
+        *) echo "用法: batch.sh [wipe|main|deploy|run]" >&2; exit 2 ;;
     esac
+    exit $?
 fi
