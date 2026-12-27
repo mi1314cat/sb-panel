@@ -889,6 +889,26 @@ bash src/conf/share.sh check all                   # 生成后一致性校验 (�
 
 - URL 仅含 128-bit 随机 token，**不**包含任何节点信息；返回完整客户端 outbound JSON
 
+### 手机 TUN 变体：原链接后加 `/tun`
+
+分享内容（单节点 `{outbounds:[…]}` / 全量聚合）不带入站，手机 SagerNet
+没有 tun 入站就不会启动 VpnService（测速正常但流量不进代理）。公共分享
+服务提供同一条记录的 TUN 变体，创建分享时面板会直接打印：
+
+```
+http://<服务器>:<分享端口>/share/<token>/tun?platform=android   # 手机
+http://<服务器>:<分享端口>/share/<token>/tun?platform=desktop   # 电脑命令行
+```
+
+- 与原链接**共用 token / 次数 / 有效期**（GET 扣 1 次，HEAD 预检不扣）；
+  注入 TUN 入站（不写 `stack`）、sniff + hijack-dns 重排、DNS 走隧道
+  防泄露（引导解析直连）、缺失的 direct/`route.final` 自动补齐。
+- 手机必须带 `platform=android`（`override_android_vpn` 防回环是
+  Android 专属）；不带参数默认 desktop。
+- mihomo YAML 分享没有 `/tun`（访问返回明确 422 且不扣次数），用原链接。
+- 局域网分发同理：客户端面板的 `/sub/<token>/tun?platform=android`
+  （见下文局域网配置分发一节），两条路语义一致。
+
 ### 三家互通：地址上的内核声明 + 两条产品（URI 普通话 / 原生 sing-box JSON）
 
 SB 的分享地址**自己声明**"我是哪个内核的哪个发行版、我提供哪些格式、每种格式从哪取"：

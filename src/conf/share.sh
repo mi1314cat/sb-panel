@@ -120,6 +120,20 @@ share_url_for() {   # 入参改成 token (存储已不在本地, 不再接受文
     echo "http://$(sb_url_host "$host"):$(sb_share_port)/share/$tok"
 }
 
+# 手机/桌面 TUN 变体展示: 原链接后加 /tun, 公共分享服务把 sing-box JSON
+# 内容注入 TUN 入站后下发 (同一 token/TTL/次数, GET 扣 1 次)。
+# 手机必须显式带 platform=android (override_android_vpn 是 Android 专属);
+# 不带参数默认 desktop, 发给手机会缺防回环字段。只展示, 不写进
+# share_tag-<tag>.txt —— 那份文件是给脚本读的原链接, 格式不能变。
+print_tun_links() { # <原分享链接>
+    local url="$1"
+    echo "  手机 (Android/SagerNet) 用这个 (自带 TUN, 导入即弹 VPN 权限):" >&2
+    echo "    ${url}/tun?platform=android" >&2
+    echo "  电脑 (Windows/Linux/macOS 命令行 sing-box) 用这个:" >&2
+    echo "    ${url}/tun?platform=desktop" >&2
+    echo "  (与原链接共用次数/有效期; mihomo YAML 分享没有 /tun, 用原链接)" >&2
+}
+
 
 # 聚合全部节点 outbound → 一份 client profile (selector PROXY + urltest AUTO + route.final)
 gen_full_profile() {
@@ -293,6 +307,7 @@ for r in recs:
 
     local url; url="$(share_url_for "$token")"
     echo "$url" | tee "$SB_OUT_DIR/share_tag-$tag.txt"
+    print_tun_links "$url"
     expires=$(printf '%s' "$rec" | python3 -c 'import sys,json;print(int(json.load(sys.stdin).get("expires_at",0)))' 2>/dev/null)
     if [[ "${expires:-0}" -gt 0 ]]; then
         print_ok "max_uses=$max_uses, 有效期 ${ttl} 小时 ($(date -d @$expires '+%F %T'))"
@@ -362,6 +377,10 @@ for r in recs:
     [[ -n "$token" ]] || { print_error "公共服务创建分享失败"; return 1; }
     url="$(share_url_for "$token")"
     echo "$url" | tee "$SB_OUT_DIR/share_tag-$tag.txt"
+    # /tun 只对 sing-box JSON 内容成立; YAML 分享展示了只会让人拉到 422
+    if [[ "$kind" != "mihomo-yaml" && "$ctype" == *json* ]]; then
+        print_tun_links "$url"
+    fi
     print_ok "max_uses=$max_uses, 有效期: $([[ "$ttl" -gt 0 ]] && echo "${ttl} 小时" || echo "永久")"
     return 0
 }
