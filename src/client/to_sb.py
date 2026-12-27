@@ -22,7 +22,11 @@
 用法:
     to_sb.py <输入文件>  --prefix <前缀>
     to_sb.py <输入文件>  --prefix <前缀> --format json|text
-输出是 sing-box 的 {"outbounds":[...]}。
+输出是 sing-box 的 {"outbounds":[...]}；WireGuard 不是旧式 outbound，
+而是 {"outbounds":[...], "endpoints":[{type: wireguard, ...}]}。
+SSR（shadowsocksr）在 sing-box 里没有对应 outbound，明确跳过并警告，
+绝不生成内核不认的 shadowsocksr。单条坏节点只跳过计数，不拖垮整份；
+全部坏（成功 0 条）时退出码为 1。
 
 设计约束:
   - 只用标准库 + PyYAML (可选)。PyYAML 缺失时降级成一个只认
@@ -102,7 +106,7 @@ CLASH_TYPE = {
     "socks": "socks",
     "http": "http",
     "ss": "shadowsocks",
-    "ssr": "shadowsocksr",
+    # 注意: 没有 "ssr" —— sing-box 无 shadowsocksr outbound, 见 SSR_SKIP_REASON。
     "vmess": "vmess",
     "vless": "vless",
     "trojan": "trojan",
@@ -142,6 +146,80 @@ def _as_list(v):
     if isinstance(v, list):
         return v
     return [x.strip() for x in str(v).split(",") if x.strip()]
+
+
+# SSR: sing-box 没有 shadowsocksr outbound。以前这里把 clash 的 ssr 映射成
+# type=shadowsocksr 原样写出, 内核 check 直接 unknown outbound type, 一条
+# SSR 就废掉整份客户端配置。现在明确跳过 + 警告计数, 不生成、不降级成 ss
+# (SSR 的 protocol/obfs 语义 ss 表达不了, 降级等于静默连不上)。
+SSR_SKIP_REASON = "SSR 不支持, 已跳过 (sing-box 无 shadowsocksr outbound)"
+SSR_TYPES = ("ssr", "shadowsocksr")
+
+# 内部标记: 这条是 WireGuard endpoint 而不是 outbound。只在本文件里流转,
+# 进输出前一定被取走 (main() 另有一道 _sb_* 兜底剥离)。
+_EP_KEY = "_sb_endpoint"
+
+
+def _wg_address_list(d):
+    """WireGuard 本机地址 -> endpoint.address (CIDR 列表)。"""
+    raw = (d.get("address") or d.get("ip") or d.get("ipv6")
+           or d.get("local-address") or d.get("local_address") or [])
+    out = []
+    for a in _as_list(raw):
+        a = str(a).strip()
+        if not a:
+            continue
+        if "/" not in a:
+            a += "/128" if ":" in a else "/32"
+        out.append(a)
+    # clash 的 ip + ipv6 两个字段同时给时, 上面只取了 ip; 把 ipv6 补上。
+    if d.get("ip") and d.get("ipv6"):
+        v6 = str(d["ipv6"]).strip()
+        if v6 and "/" not in v6:
+            v6 += "/128"
+        if v6 and v6 not in out:
+            out.append(v6)
+    return out
+
+
+def wireguard_endpoint(tag, server, port, private_key, peer_public_key,
+                       address, allowed_ips=None, mtu=None,
+                       pre_shared_key=None, reserved=None):
+    """组装 sing-box WireGuard **endpoint** (不是旧式 outbound)。
+
+    新版 sing-box 的 WireGuard 是 endpoints[]:
+        {type: wireguard, tag, address: [...], private_key,
+         peers: [{address, port, public_key, allowed_ips: [...]}]}
+    旧式 outbound 的 server/server_port/peer_public_key/local_address
+    字段在新内核里已不存在, 写出去整份配置 check 失败。
+    必填项缺任何一个都返回 None (由调用方跳过计数), 不写半成品。
+    """
+    try:
+        port = int(port or 0)
+    except (TypeError, ValueError):
+        return None
+    if not tag or not server or not (1 <= port <= 65535):
+        return None
+    if not private_key or not peer_public_key or not address:
+        return None
+    peer = {"address": str(server), "port": port,
+            "public_key": str(peer_public_key),
+            "allowed_ips": [str(x) for x in _as_list(allowed_ips)]
+                           or ["0.0.0.0/0", "::/0"]}
+    if pre_shared_key:
+        peer["pre_shared_key"] = str(pre_shared_key)
+    if reserved:
+        peer["reserved"] = reserved
+    ep = {"type": "wireguard", "tag": tag,
+          "address": [str(x) for x in _as_list(address)],
+          "private_key": str(private_key), "peers": [peer]}
+    if mtu:
+        try:
+            ep["mtu"] = int(mtu)
+        except (TypeError, ValueError):
+            pass
+    ep[_EP_KEY] = True
+    return ep
 
 
 def _parse_server_ports(raw):
@@ -303,14 +381,31 @@ def transport_from_clash(d):
 def clash_to_outbound(d, prefix=""):
     if not isinstance(d, dict):
         return None
-    ctype = (d.get("type") or "").strip().lower()
+    ctype = str(d.get("type") or "").strip().lower()
+    if ctype in SSR_TYPES:
+        return None     # 调用方按 SSR_SKIP_REASON 明确警告, 不生成 shadowsocksr
     sbtype = CLASH_TYPE.get(ctype)
     if not sbtype:
         return None
     name = str(d.get("name") or d.get("server") or sbtype)
+    if sbtype == "wireguard":
+        # WireGuard -> endpoints[], 不再生成旧式 outbound。
+        return wireguard_endpoint(
+            _prefixed(prefix, name), d.get("server"), d.get("port"),
+            d.get("private-key") or d.get("privateKey") or d.get("private_key"),
+            d.get("public-key") or d.get("publicKey") or d.get("peer_public_key"),
+            _wg_address_list(d),
+            allowed_ips=d.get("allowed-ips") or d.get("allowed_ips"),
+            mtu=d.get("mtu"),
+            pre_shared_key=d.get("pre-shared-key") or d.get("pre_shared_key"),
+            reserved=d.get("reserved"))
+    try:
+        port = int(d.get("port") or 0)
+    except (TypeError, ValueError):
+        return None
     ob = {"type": sbtype, "tag": _prefixed(prefix, name),
-          "server": d.get("server"), "server_port": int(d.get("port") or 0)}
-    if not ob["server"] or not ob["server_port"]:
+          "server": d.get("server"), "server_port": port}
+    if not ob["server"] or not (1 <= ob["server_port"] <= 65535):
         return None
 
     # 认证 (socks / http 支持)
@@ -373,7 +468,7 @@ def clash_to_outbound(d, prefix=""):
         ob[_TR_KEY] = refused_net
 
     # 各协议自己的必填字段
-    if sbtype in ("shadowsocks", "shadowsocksr"):
+    if sbtype == "shadowsocks":
         ob["method"] = d.get("cipher") or d.get("method") or "aes-128-gcm"
         ob["password"] = str(d.get("password") or "")
     elif sbtype == "vmess":
@@ -426,15 +521,18 @@ def clash_to_outbound(d, prefix=""):
             ob["reuse"] = True
         if d.get("udp") is False:
             ob["network"] = "tcp"
-    elif sbtype == "wireguard":
-        ob["private_key"] = d.get("private-key") or d.get("privateKey") or ""
-        ob["peer_public_key"] = d.get("public-key") or d.get("publicKey") or ""
-        ob["local_address"] = _as_list(d.get("ip") or d.get("local-address"))
-        ob["mtu"] = int(d.get("mtu") or 1408)
-
     if sbtype == "anytls":
         ob["password"] = str(d.get("password") or "")
 
+    # 必填字段缺失 = 坏节点: 跳过这一条, 不能写出一个内核 check 必挂的
+    # outbound 把同批其它好节点一起拖垮。
+    if sbtype in ("vmess", "vless", "tuic") and not ob.get("uuid"):
+        return None
+    if sbtype in ("shadowsocks", "trojan", "hysteria2", "anytls") \
+            and not ob.get("password"):
+        return None
+    if sbtype == "snell" and not ob.get("psk"):
+        return None
     return ob
 
 
@@ -467,6 +565,8 @@ def uri_to_outbound(line, prefix=""):
         rest, frag = rest.rsplit("#", 1)
     frag = up.unquote(frag)
 
+    if scheme in SSR_TYPES:
+        return None     # SSR 明确跳过并警告 (convert 按 SSR_SKIP_REASON 计数)
     if scheme == "vmess":
         return _vmess_uri(rest, frag, prefix)
     # ★ 这个分派必须与 `URI_RE` 认的 scheme **逐个对齐**, 也要与 `_std_uri` 真实现了的
@@ -511,7 +611,7 @@ def _vmess_uri(rest, frag, prefix):
           "uuid": d.get("id") or d.get("uuid") or "",
           "security": d.get("scy") or d.get("security") or "auto",
           "alter_id": int(d.get("aid") or 0)}
-    if not ob["server"] or not ob["server_port"]:
+    if not ob["server"] or not (1 <= ob["server_port"] <= 65535) or not ob["uuid"]:
         return None
     tls = {}
     tlsmode = str(d.get("tls", "")).lower()
@@ -652,6 +752,8 @@ def _std_uri(scheme, rest, frag, prefix):
             ob["method"], ob["password"] = m, pw
         else:
             ob["method"], ob["password"] = "aes-128-gcm", user
+        if not ob["method"] or not ob["password"]:
+            return None
         return ob
 
     if scheme == "vless":
@@ -749,6 +851,13 @@ def _std_uri(scheme, rest, frag, prefix):
     elif net not in _TCP_NET:
         # xhttp / mkcp / httpupgrade / 任何没见过的传输: 绝不静默当 tcp。
         ob[_TR_KEY] = net
+    # 必填字段缺失 = 坏链接, 只跳过这一条 (不写半成品拖垮整份)。
+    if scheme in ("vless", "tuic") and not ob.get("uuid"):
+        return None
+    if scheme in ("trojan", "hysteria2", "hy2", "anytls") and not ob.get("password"):
+        return None
+    if not (1 <= port <= 65535):
+        return None
     return ob
 
 
@@ -761,17 +870,17 @@ def _std_uri(scheme, rest, frag, prefix):
 # --------------------------------------------------------------------------
 # 输入分类
 # --------------------------------------------------------------------------
-URI_RE = re.compile(r"^(vmess|vless|trojan|ss|socks5?|http|hysteria2|hy2|tuic|anytls|snell)://", re.I)
+URI_RE = re.compile(r"^(vmess|vless|trojan|ss|ssr|socks5?|http|hysteria2|hy2|tuic|anytls|snell)://", re.I)
 
 
 def looks_base64_sub(text):
     """整份是 base64 且解开后有明显的 share URI。"""
-    t = text.strip()
-    if not t or "\n" in t:
+    t = re.sub(r"\s+", "", text.strip())
+    if not t:
         return False
-    if URI_RE.match(t):
+    if URI_RE.match(text.strip()):
         return False
-    if not re.fullmatch(r"[A-Za-z0-9+/=\s]+", t):
+    if not re.fullmatch(r"[A-Za-z0-9+/=_-]+", t):
         return False
     try:
         dec = base64.b64decode(t + "=" * (-len(t) % 4)).decode("utf-8", "replace")
@@ -780,9 +889,62 @@ def looks_base64_sub(text):
     return bool(URI_RE.search(dec))
 
 
+def _finalize(obs, rep):
+    """收尾: 剥内部标记、按 tag 去重 (outbound 与 endpoint 共用 tag 命名空间)。
+
+    重复 tag 会让内核整份拒绝启动, 所以后出现的重复条目只跳过计数。
+    rep["ok"] 在这里按实际保留数重算, 保证 共 = 成功 + 跳过 的账对得上
+    (分组类 outbound 不计入 total 的 sing-box JSON 分支除外)。
+    """
+    eps = rep.setdefault("endpoints", [])
+    seen, keep_obs, keep_eps = set(), [], []
+    for o in obs:
+        o = {k: v for k, v in o.items() if not str(k).startswith("_sb_")}
+        tag = o.get("tag")
+        if tag in seen:
+            _skip_note(rep, "重复 tag 已跳过: %s" % tag)
+            continue
+        seen.add(tag)
+        keep_obs.append(o)
+    for e in eps:
+        e = {k: v for k, v in e.items() if not str(k).startswith("_sb_")}
+        tag = e.get("tag")
+        if tag in seen:
+            _skip_note(rep, "重复 tag 已跳过: %s" % tag)
+            continue
+        seen.add(tag)
+        keep_eps.append(e)
+    rep["endpoints"] = keep_eps
+    rep["ok"] = len(keep_obs) + len(keep_eps)
+    return keep_obs, rep
+
+
+def _old_wg_outbound_to_endpoint(o, prefix=""):
+    """旧式 wireguard outbound (sing-box JSON 输入) -> endpoint。"""
+    tag = o.get("tag")
+    if prefix and isinstance(tag, str):
+        tag = _prefixed(prefix, tag)
+    return wireguard_endpoint(
+        tag, o.get("server"), o.get("server_port"),
+        o.get("private_key"),
+        o.get("peer_public_key") or o.get("public_key"),
+        o.get("local_address") or o.get("address") or [],
+        allowed_ips=o.get("allowed_ips"), mtu=o.get("mtu"),
+        pre_shared_key=o.get("pre_shared_key"), reserved=o.get("reserved"))
+
+
+# sing-box JSON 透传时认的 outbound 类型。未知类型写进配置只会让内核整份
+# FATAL, 所以未知/SSR 一律跳过计数, 不透传。
+_SB_KNOWN_OUTBOUND = {
+    "socks", "http", "shadowsocks", "vmess", "vless", "trojan",
+    "hysteria", "hysteria2", "tuic", "anytls", "snell", "shadowtls",
+    "ssh", "naive", "tor",
+}
+
+
 def convert(data, prefix=""):
-    """返回 (outbounds, 报告 dict)。"""
-    rep = {"total": 0, "ok": 0, "skip": 0, "reasons": {}}
+    """返回 (outbounds, 报告 dict); WireGuard endpoint 在 rep["endpoints"]。"""
+    rep = {"total": 0, "ok": 0, "skip": 0, "reasons": {}, "endpoints": []}
 
     def _note(r):
         rep["skip"] += 1
@@ -817,31 +979,99 @@ def convert(data, prefix=""):
     # 1) sing-box JSON
     try:
         j = json.loads(text)
-        if isinstance(j, dict) and isinstance(j.get("outbounds"), list):
-            obs = [o for o in j["outbounds"] if isinstance(o, dict)
-                   and o.get("type") not in ("selector", "urltest", "direct", "block", "dns")]
-            rep["format"] = "sing-box-json"
-            rep["total"] = len(obs)
-            keep = []
-            for o in obs:
-                if prefix and o.get("tag"):
+    except Exception:
+        j = None
+    if isinstance(j, dict) and (isinstance(j.get("outbounds"), list)
+                                or isinstance(j.get("endpoints"), list)):
+        rep["format"] = "sing-box-json"
+        keep = []
+        # 已有 endpoints 原样透传 (校验基本形状, 坏的只跳过那一条)
+        for e in j.get("endpoints") or []:
+            rep["total"] += 1
+            try:
+                if not isinstance(e, dict) or not isinstance(e.get("tag"), str) \
+                        or not e.get("tag") or not e.get("type"):
+                    _note("坏 endpoint 已跳过 (缺 type/tag)")
+                    continue
+                if str(e.get("type")).lower() in SSR_TYPES:
+                    _note(SSR_SKIP_REASON)
+                    continue
+                if e.get("type") == "wireguard" and (
+                        not e.get("address") or not e.get("private_key")
+                        or not e.get("peers")):
+                    _note("WireGuard endpoint 字段不全, 已跳过")
+                    continue
+                e = dict(e)
+                if prefix:
+                    e["tag"] = _prefixed(prefix, e["tag"])
+                rep["endpoints"].append(e)
+                rep["ok"] += 1
+            except Exception as exc:
+                _note("endpoint 解析异常已跳过: %s" % type(exc).__name__)
+        for o in j.get("outbounds") or []:
+            # 分组/辅助类不算节点, 不计入 total (与旧行为一致)
+            if isinstance(o, dict) and o.get("type") in (
+                    "selector", "urltest", "direct", "block", "dns"):
+                continue
+            rep["total"] += 1
+            try:
+                if not isinstance(o, dict):
+                    _note("坏 outbound 已跳过 (不是对象)")
+                    continue
+                o = dict(o)
+                otype = str(o.get("type") or "").lower()
+                if otype in SSR_TYPES:
+                    _note(SSR_SKIP_REASON)
+                    continue
+                if otype == "wireguard":
+                    ep = _old_wg_outbound_to_endpoint(o, prefix)
+                    if not ep:
+                        _note("WireGuard 字段不全, 已跳过")
+                        continue
+                    ep.pop(_EP_KEY, None)
+                    rep["endpoints"].append(ep)
+                    rep["ok"] += 1
+                    continue
+                if otype not in _SB_KNOWN_OUTBOUND:
+                    _note("未知 outbound type 已跳过: %s" % (otype or "?"))
+                    continue
+                if not isinstance(o.get("tag"), str) or not o.get("tag"):
+                    _note("坏 outbound 已跳过 (缺 tag)")
+                    continue
+                if not o.get("server") or not o.get("server_port"):
+                    # hysteria2 端口跳跃只有 server_ports 也合法
+                    if not o.get("server_ports"):
+                        _note("坏 outbound 已跳过 (缺 server/server_port): %s" % o["tag"])
+                        continue
+                if otype in ("vmess", "vless", "tuic") and not o.get("uuid"):
+                    _note("坏 outbound 已跳过 (缺 uuid): %s" % o["tag"])
+                    continue
+                if otype in ("shadowsocks", "trojan", "hysteria2", "anytls") \
+                        and not o.get("password"):
+                    _note("坏 outbound 已跳过 (缺 password): %s" % o["tag"])
+                    continue
+                if prefix:
                     o["tag"] = _prefixed(prefix, o["tag"])
                 if _keep(o, tag=o.get("tag")):
                     keep.append(o)
-            rep["ok"] = len(keep)
-            return keep, rep
-        if isinstance(j, list):
-            rep["format"] = "mihomo-json"
-            return _from_clash_list(j, prefix, rep, _keep)
-    except Exception:
-        pass
+                    rep["ok"] += 1
+            except Exception as exc:
+                # 单条坏不拖垮整份
+                _note("outbound 解析异常已跳过: %s" % type(exc).__name__)
+        return _finalize(keep, rep)
+    if isinstance(j, list):
+        rep["format"] = "mihomo-json"
+        return _from_clash_list(j, prefix, rep, _keep)
 
     # 2) YAML (mihomo 片段 / 整份)
     if re.search(r"^\s*(-\s+)?(name|proxies|proxy-groups)\s*:", text, re.M):
         try:
             y = load_yaml(text)
         except Exception:
-            y = None
+            rep["format"] = "mihomo-yaml"
+            rep["total"] = 1
+            _note("YAML 解析失败, 整份无法转换")
+            return _finalize([], rep)
         if isinstance(y, dict):
             lst = y.get("proxies") or []
             rep["format"] = "mihomo-yaml"
@@ -853,7 +1083,8 @@ def convert(data, prefix=""):
     # 3) base64 订阅
     if looks_base64_sub(text):
         try:
-            text = base64.b64decode(text.strip() + "=" * (-len(text.strip()) % 4)).decode("utf-8", "replace")
+            t = re.sub(r"\s+", "", text.strip())
+            text = base64.b64decode(t + "=" * (-len(t) % 4)).decode("utf-8", "replace")
         except Exception:
             pass
 
@@ -878,24 +1109,30 @@ def convert(data, prefix=""):
                 _note("URI 协议未收录: %s" % (l.split("://", 1)[0] if "://" in l else l[:24]))
                 continue
             rep["total"] += 1
+            scheme = l.split("://", 1)[0].lower()
             try:
                 o = uri_to_outbound(l, prefix)
             except Exception as e:
-                o = None
-                _note("解析异常: %s" % type(e).__name__)
-            if not o:
-                _note("不支持的 URI: %s" % l.split("://", 1)[0])
+                # 单条坏链接只跳过计数, 不拖垮整份; 且只记一次账。
+                _note("解析异常已跳过: %s (%s)" % (scheme, type(e).__name__))
                 continue
-            # 原文链接一并交给 compat: 它是"节点是什么"的唯一可信来源
-            # （to_sb 遇到没写的传输是静默降级, 只看出站看不出问题）
+            if not o:
+                if scheme in SSR_TYPES:
+                    _note(SSR_SKIP_REASON)
+                else:
+                    _note("不支持或字段不全的 URI 已跳过: %s" % scheme)
+                continue
             if not _keep(o, uri=l, tag=o.get("tag")):
                 continue
-            obs.append(o)
+            if o.pop(_EP_KEY, None):
+                rep["endpoints"].append(o)
+            else:
+                obs.append(o)
             rep["ok"] += 1
-        return obs, rep
+        return _finalize(obs, rep)
 
     rep["format"] = "未知"
-    return [], rep
+    return _finalize([], rep)
 
 
 def _skip_note(rep, msg):
@@ -914,23 +1151,40 @@ def _skip_note(rep, msg):
 
 
 def _from_clash_list(lst, prefix, rep, _keep=None):
+    rep.setdefault("endpoints", [])
+    if not isinstance(lst, list):
+        rep["total"] = 1
+        _skip_note(rep, "proxies 不是列表, 整份无法转换")
+        return _finalize([], rep)
     rep["total"] = len(lst)
     obs = []
     for d in lst:
+        ctype = str(d.get("type") or "").strip().lower() if isinstance(d, dict) else "?"
         try:
             o = clash_to_outbound(d, prefix)
-        except Exception:
-            o = None
-        if not o:
-            _skip_note(rep, "不支持的 clash type: %s" % (d.get("type") if isinstance(d, dict) else "?"))
+        except Exception as exc:
+            # 单条坏只跳过计数, 不拖垮整份。
+            _skip_note(rep, "clash 节点解析异常已跳过: %s (%s)"
+                       % (ctype, type(exc).__name__))
             continue
-        # mihomo 的 proxies 里没有分享原文（除了 yaml 片段本身）, 所以只能用出站判;
-        # 原始片段由 compat 的 raw_fields 保真（不变式 I1）。
+        if not o:
+            if ctype in SSR_TYPES:
+                _skip_note(rep, SSR_SKIP_REASON)
+            elif ctype == "wireguard":
+                _skip_note(rep, "WireGuard 字段不全, 已跳过")
+            elif ctype in CLASH_TYPE:
+                _skip_note(rep, "clash 节点字段不全已跳过: %s" % ctype)
+            else:
+                _skip_note(rep, "不支持的 clash type: %s" % ctype)
+            continue
         if _keep is not None and not _keep(o, tag=o.get("tag")):
             continue
-        obs.append(o)
-        rep["ok"] += 1
-    return obs, rep
+        if o.pop(_EP_KEY, None):
+            rep["endpoints"].append(o)
+        else:
+            obs.append(o)
+        rep["ok"] = rep.get("ok", 0) + 1
+    return _finalize(obs, rep)
 
 
 def main():
@@ -941,12 +1195,20 @@ def main():
     path = args[0]
     prefix = ""
     if "--prefix" in args:
-        prefix = args[args.index("--prefix") + 1] + "-"
-    elif "--prefix" in args[:-1]:
-        prefix = ""
+        i = args.index("--prefix")
+        if i + 1 >= len(args):
+            print("用法: to_sb.py <输入文件> [--prefix P] [--compat-report R]",
+                  file=sys.stderr)
+            return 2
+        prefix = args[i + 1] + "-"
     report = ""
     if "--compat-report" in args:
-        report = args[args.index("--compat-report") + 1]
+        i = args.index("--compat-report")
+        if i + 1 >= len(args):
+            print("用法: to_sb.py <输入文件> [--prefix P] [--compat-report R]",
+                  file=sys.stderr)
+            return 2
+        report = args[i + 1]
     try:
         data = open(path, "rb").read()
     except OSError as e:
@@ -956,7 +1218,13 @@ def main():
     # 兜底: 内部标记（_sb_*）绝不会进配置 —— 内核 DisallowUnknownFields/解码是严格的,
     # 一个内部键就能让整份配置作废。_keep 已经取走过它们, 这里再兜一道。
     obs = [{k: v for k, v in o.items() if not str(k).startswith("_sb_")} for o in obs]
-    json.dump({"outbounds": obs}, sys.stdout, ensure_ascii=False, indent=1)
+    eps = [{k: v for k, v in e.items() if not str(k).startswith("_sb_")}
+           for e in rep.get("endpoints", [])]
+    out = {"outbounds": obs}
+    if eps:
+        out["endpoints"] = eps
+    json.dump(out, sys.stdout, ensure_ascii=False, indent=1)
+    sys.stdout.write("\n")
     sys.stderr.write("[to_sb] 格式=%s 共=%d 成功=%d 跳过=%d %s\n" % (
         rep.get("format"), rep["total"], rep["ok"], rep["skip"],
         ("跳过原因=" + json.dumps(rep["reasons"], ensure_ascii=False)) if rep["reasons"] else ""))
@@ -972,7 +1240,12 @@ def main():
                 json.dump(rep, fh, ensure_ascii=False, indent=1)
         except OSError as e:
             sys.stderr.write("[to_sb] compat 报告写不进去: %s\n" % e)
-    return 0 if obs else 1
+    if not obs and not eps:
+        # 全部坏 / 一条都没转换出来: 明确失败, 不让调用方把空配置当成功。
+        sys.stderr.write("[to_sb] 警告: 没有任何可用节点 (共=%d 跳过=%d)\n"
+                         % (rep["total"], rep["skip"]))
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

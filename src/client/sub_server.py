@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import threading
+import urllib.parse as up
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # 允许导入的客户端
@@ -51,14 +52,29 @@ def load_token(path):
 #   3. sing-box check **不验证 gVisor 是否真编进内核**, 要到 start inbound
 #      才炸。所以本机(带 gVisor)测永远是绿的, 只有用户手机才暴露。
 #      这个坑只能靠"不发可能不兼容的值"来躲, 没法靠测试发现。
-TUN_INBOUND = {
-    "type": "tun",
-    "tag": "tun-in",
-    "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-    "mtu": 9000,
-    "auto_route": True,
-    "strict_route": True,
-}
+def tun_inbound(platform="desktop"):
+    """按平台生成 TUN 入站模板。
+
+    desktop (默认) 与 android 的入站本身相同, 差别在 route 侧:
+    override_android_vpn 只在 Android 上有意义 (官方: Only supported on
+    Android), 发给桌面端轻则被忽略、重则新版内核报 unknown/unsupported。
+    所以平台必须显式区分: --platform android 才写 override_android_vpn,
+    默认 desktop 绝不写 (见 load_config)。
+    """
+    if platform not in ("android", "desktop"):
+        raise ValueError("unknown platform: %r" % (platform,))
+    return {
+        "type": "tun",
+        "tag": "tun-in",
+        "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+        "mtu": 9000,
+        "auto_route": True,
+        "strict_route": True,
+    }
+
+
+# 兼容旧引用: 默认即 desktop 模板。
+TUN_INBOUND = tun_inbound("desktop")
 
 
 
@@ -82,7 +98,68 @@ def _is_foreign_resolver(srv):
     return False
 
 
-def load_config(confdir, with_tun=False):
+def _sanitize_outbounds(merged):
+    """分发前清理旧格式出站: SSR 删除、旧 WireGuard outbound 转 endpoint。
+
+    conf/ 里可能是旧版面板生成的 90-outbounds.json。把 shadowsocksr /
+    旧 wireguard outbound 原样发给新版内核, 对端整份配置 check 失败。
+    删除 SSR 时必须同时从 selector/urltest 的成员表里摘掉它的 tag 并
+    修 default, 否则引用悬空同样 FATAL。
+    """
+    obs = merged.get("outbounds") or []
+    if not isinstance(obs, list):
+        raise ValueError("outbounds is not a list")
+    eps = merged.get("endpoints") or []
+    if not isinstance(eps, list):
+        raise ValueError("endpoints is not a list")
+    removed, keep = set(), []
+    for o in obs:
+        if not isinstance(o, dict):
+            raise ValueError("outbound is not a JSON object")
+        t = str(o.get("type") or "").lower()
+        if t in ("ssr", "shadowsocksr"):
+            if o.get("tag"):
+                removed.add(o["tag"])
+            continue
+        if t == "wireguard":
+            peer = {"address": o.get("server"), "port": o.get("server_port"),
+                    "public_key": o.get("peer_public_key") or o.get("public_key"),
+                    "allowed_ips": o.get("allowed_ips") or ["0.0.0.0/0", "::/0"]}
+            addr = o.get("local_address") or o.get("address") or []
+            if not (o.get("tag") and peer["address"] and peer["port"]
+                    and peer["public_key"] and o.get("private_key") and addr):
+                if o.get("tag"):
+                    removed.add(o["tag"])
+                continue
+            ep = {"type": "wireguard", "tag": o["tag"], "address": addr,
+                  "private_key": o["private_key"], "peers": [peer]}
+            if o.get("mtu"):
+                ep["mtu"] = o["mtu"]
+            eps.append(ep)
+            continue
+        keep.append(o)
+    if removed:
+        pruned = []
+        for o in keep:
+            if o.get("type") in ("selector", "urltest") \
+                    and isinstance(o.get("outbounds"), list):
+                members = [m for m in o["outbounds"] if m not in removed]
+                if not members:
+                    continue    # 空组删掉, 不能留悬空引用
+                o = dict(o, outbounds=members)
+                if o.get("default") in removed or o.get("default") not in members:
+                    if "default" in o:
+                        o["default"] = members[0]
+            pruned.append(o)
+        keep = pruned
+    merged["outbounds"] = keep
+    if eps:
+        merged["endpoints"] = eps
+    else:
+        merged.pop("endpoints", None)
+
+
+def load_config(confdir, with_tun=False, platform="desktop"):
     """实时合并 conf/ 下的所有片段。
 
     早先的��现是读一份预生成的快照 (sub.json), 靠 apply_change 钩子刷新。
@@ -95,6 +172,8 @@ def load_config(confdir, with_tun=False):
     拉取立刻就是最新的。代价是每个请求读几个 JSON 文件, 局域网这个量级
     完全无所谓。
     """
+    if platform not in ("android", "desktop"):
+        raise ValueError("unknown platform: %r" % (platform,))
     merged = {}
     for fn in sorted(os.listdir(confdir)):
         if not fn.endswith(".json"):
@@ -102,17 +181,26 @@ def load_config(confdir, with_tun=False):
         fp = os.path.join(confdir, fn)
         if not os.path.isfile(fp):
             continue
+        # 坏 JSON 片段绝不静默跳过: 跳过等于发一份残缺配置 (可能少了
+        # DNS/路由/出站), 对端拿到后要么起不来要么静默泄露, 而这边还
+        # 报 200。宁可整份 503, 让拉取方明确知道配置坏了。
         try:
             with open(fp) as fh:
-                merged.update(json.load(fh))
-        except (OSError, ValueError):
-            continue
+                frag = json.load(fh)
+        except (OSError, ValueError) as e:
+            raise ValueError("bad config fragment %s: %s" % (fn, e))
+        if not isinstance(frag, dict):
+            raise ValueError("bad config fragment %s: not a JSON object" % fn)
+        merged.update(frag)
     # 去掉入站: 别的设备用 TUN 还是 SOCKS、监听哪个端口是它自己的事
     merged.pop("inbounds", None)
     # clash_api 的 external_ui 是本机绝对路径, 在别的设备上不存在
     merged.pop("experimental", None)
-    if not merged.get("outbounds"):
+    if not isinstance(merged.get("outbounds"), list) or not merged["outbounds"]:
         raise ValueError("no outbounds")
+    _sanitize_outbounds(merged)
+    if not merged.get("outbounds"):
+        raise ValueError("no usable outbounds")
 
     # 兼容 sing-box 1.14.6+: 路由规则里引用的出站必须显式存在。
     # 规则里有 {"ip_is_private": True, "outbound": "direct"}, 而 conf/ 的
@@ -124,9 +212,13 @@ def load_config(confdir, with_tun=False):
         merged["outbounds"].insert(0, {"type": "direct", "tag": "direct"})
 
     if with_tun:
-        merged["inbounds"] = [dict(TUN_INBOUND)]
+        merged["inbounds"] = [tun_inbound(platform)]
         route = merged.setdefault("route", {})
-        _fix_rules_for_tun(route.setdefault("rules", []))
+        if not isinstance(route, dict):
+            raise ValueError("route is not a JSON object")
+        if not isinstance(route.setdefault("rules", []), list):
+            raise ValueError("route.rules is not a list")
+        _fix_rules_for_tun(route["rules"])
 
         # 防路由回环 —— Android 上必须同时开这两个。
         #
@@ -151,8 +243,15 @@ def load_config(confdir, with_tun=False):
         # auto_detect_interface 启用时才有意义, 所以两个一起设, 且
         # auto_detect_interface 必须保持 true (它的作用是在 Android 上
         # 作为 override_android_vpn 的前置开关)。
+        #
+        # 平台分工: android 才写 override_android_vpn; desktop (默认)
+        # 不但不写, 还要把 conf/ 里可能残留的该字段摘掉 —— 它是
+        # Android 专属字段, 发给桌面端没有意义且可能被新版内核拒绝。
         route["auto_detect_interface"] = True
-        route["override_android_vpn"] = True
+        if platform == "android":
+            route["override_android_vpn"] = True
+        else:
+            route.pop("override_android_vpn", None)
 
         # ---- DNS 上游的可达性: TUN 模式下必须挑直连能通的 -------------
         #
@@ -217,8 +316,13 @@ def load_config(confdir, with_tun=False):
         # 解析器(1.1.1.1), 它的结果与境外出口匹配; 境外那个不可用时
         # 再退到国内的那个。
         dns = merged.get("dns")
+        if dns is not None and not isinstance(dns, dict):
+            raise ValueError("dns is not a JSON object")
         if isinstance(dns, dict):
             servers = dns.get("servers", [])
+            if not isinstance(servers, list) \
+                    or not all(isinstance(x, dict) for x in servers):
+                raise ValueError("dns.servers is not a list of objects")
             # 走隧道后, 优先级不再由"本地直连可达性"决定, 而是由
             # "解析结果是否与代理出口匹配"决定 —— 境外解析器优先。
             foreign = [x for x in servers
@@ -282,29 +386,44 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""
     token_path = ""
     conf_dir = ""
+    platform = "desktop"
 
     def log_message(self, fmt, *args):
         # 静默: 这个服务的访问日志没有价值, 反而会刷屏
         pass
 
-    def _deny(self):
+    def _deny(self, write_body=True):
         # 用 404 而不是 403: 不泄露"路径存在但没权限"这一信息
         body = b"not found\n"
         self.send_response(404)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if write_body:
+            self.wfile.write(body)
 
-    def _serve(self, write_body):
+    def _unavailable(self, write_body=True):
+        """配置坏/未生成: 503, 绝不发残缺配置冒充成功。"""
+        body = ('{"error":"配置尚未生成或配置片段损坏, 请先在面板里检查"}'
+                .encode("utf-8"))
+        self.send_response(503)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if write_body:
+            self.wfile.write(body)
+
+    def _serve(self, body, write_body=True):
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Disposition",
                          'attachment; filename="sb-client.json"')
-        self.send_header("Content-Length", str(len(write_body)))
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(write_body)
+        if write_body:
+            self.wfile.write(body)
 
     def _expected(self):
         """/sub/<token> —— token 每次重读, 重置后立刻生效, 不用重启服务"""
@@ -318,35 +437,44 @@ class Handler(BaseHTTPRequestHandler):
         exp = SUB_PATH + tok
         return path in (exp, exp + "/tun")
 
-    def do_GET(self):
+    def _request_platform(self):
+        """平台: 默认取启动参数 --platform, 单次请求可用 ?platform= 覆盖。
+
+        覆盖是为了同一分发服务同时给手机和桌面发 TUN 配置; 不带参数时
+        严格按 --platform (默认 desktop, 不写 override_android_vpn)。
+        非法平台值返回 None, 调用方按 503 处理, 不猜。
+        """
+        qs = up.parse_qs(up.urlsplit(self.path).query)
+        vals = qs.get("platform")
+        if not vals:
+            return self.platform
+        return vals[0] if vals[0] in ("android", "desktop") else None
+
+    def _handle(self, write_body):
         path = self.path.split("?", 1)[0]
         if not self._authorized(path):
-            self._deny()
+            self._deny(write_body)
+            return
+        platform = self._request_platform()
+        if platform is None:
+            self._unavailable(write_body)
             return
         try:
-            body = load_config(self.conf_dir,
-                               path.endswith("/tun"))
-        except (OSError, ValueError) as e:
-            body = ('{"error":"配置尚未生成, 请先在面板里启动该服务"}'
-                    .encode("utf-8"))
-            self.send_response(503)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            body = load_config(self.conf_dir, path.endswith("/tun"),
+                               platform=platform)
+        except Exception:
+            # 坏 JSON 片段 / 结构损坏 / 目录不可读: 一律 503。
+            # 以前 do_HEAD 这里没有异常处理, load_config 一抛就断开
+            # 连接, 客户端只看到空响应, 根本不知道是配置坏了。
+            self._unavailable(write_body)
             return
-        self._serve(body)
+        self._serve(body, write_body)
+
+    def do_GET(self):
+        self._handle(write_body=True)
 
     def do_HEAD(self):
-        path = self.path.split("?", 1)[0]
-        if not self._authorized(path):
-            self._deny()
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(
-                len(load_config(self.conf_dir, path.endswith("/tun")))))
-        self.end_headers()
+        self._handle(write_body=False)
 
 
 def main():
@@ -354,10 +482,15 @@ def main():
     ap.add_argument("--port", type=int, default=9293)
     ap.add_argument("--token-file", required=True)
     ap.add_argument("--config-dir", required=True)
+    ap.add_argument("--platform", choices=("android", "desktop"),
+                    default="desktop",
+                    help="TUN 模板平台 (默认 desktop: 不写 "
+                         "override_android_vpn; android 才写)")
     args = ap.parse_args()
 
     Handler.token_path = args.token_file
     Handler.conf_dir = args.config_dir
+    Handler.platform = args.platform
 
     # 每次请求都重读 token, 不缓存 —— 面板里重置 token 后立刻生效,
     # 不需要重启这个服务。

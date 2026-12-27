@@ -6,7 +6,8 @@
 # 管理: Clash API (external_controller) + metacubexd Web UI
 # 服务: systemd sb-client.service (缺失时回退 transient sb-client-adhoc)
 # 导入: client.sh add <share-url | local.json>
-# CLI: bash client.sh {install|init|add|list|update|del|start|stop|restart|reload|status|info|check|install-ui|service|settings}
+# CLI: bash client.sh {install|init|add|list|update|del|start|stop|restart|reload|status|info|check|install-ui|service|settings|switch|test|uninstall}
+#      bash client.sh {--help|--version|--json status|status --json}
 # 部署根目录默认 /opt/sb-client (可在 /etc/sb-client.env 覆盖)
 # ==============================================================
 set -u
@@ -334,6 +335,54 @@ print_ok(){ printf "${GREEN}[OK]   %s${RESET}\n" "$1" >&2; }
 print_warn(){ printf "${YELLOW}[WARN] %s${RESET}\n" "$1" >&2; }
 print_err(){ printf "${RED}[ERR]  %s${RESET}\n" "$1" >&2; }
 
+# ---------- 版本 / 用法 ----------
+SB_CLIENT_VERSION="${SB_CLIENT_VERSION:-}"
+client_version() {
+    if [[ -n "$SB_CLIENT_VERSION" ]]; then printf '%s' "$SB_CLIENT_VERSION"; return 0; fi
+    local f v
+    for f in "$SELF_DIR/VERSION" "$SELF_DIR/../../VERSION" "$CLIENT_ROOT/VERSION"; do
+        if [[ -s "$f" ]]; then
+            v=$(head -1 "$f" 2>/dev/null | tr -d ' \r\n')
+            [[ -n "$v" ]] && { printf '%s' "$v"; return 0; }
+        fi
+    done
+    printf 'dev'
+}
+kernel_version() {
+    if [[ -x "$CLIENT_BIN" ]]; then
+        "$CLIENT_BIN" version 2>/dev/null | head -1
+    else
+        printf '未安装'
+    fi
+}
+usage() {
+    cat <<EOF
+用法: client.sh <命令> [参数]
+  (无参数)              打开交互面板
+  install               安装 sing-box 内核
+  init                  初始化基础配置并启动
+  add <url|URI|文件>    添加节点/订阅 (成功后自动应用生效)
+  list                  列出节点
+  del <tag>             删除节点 (成功后自动应用生效)
+  update                更新全部订阅 (全失败退出 1, 部分失败退出 5)
+  switch <tag>          通过 Clash API 把 PROXY 切到 <tag> (含 AUTO/分组)
+  test [tag]            通过 Clash delay API 测延迟 (默认 PROXY 当前选择)
+  start|stop|restart|reload
+  status [--json]       查看状态 (服务未运行退出 1; --json 输出 JSON)
+  --json status         同 status --json
+  check                 配置检查
+  info                  Web UI / Clash API 信息
+  service               安装 systemd 服务
+  install-ui            下载 Web UI
+  settings              客户端设置
+  uninstall [--yes|--force]
+                        卸载 (含配置分发服务; --yes/--force 免确认全删)
+  --help|-h|help        显示本帮助
+  --version|-V|version  显示版本
+退出码: 0 成功, 1 失败/服务未运行, 2 用法错误/未知命令, 5 部分失败
+EOF
+}
+
 # ---------- 基础 UI (纵向排版, 不依赖终端能力) ----------
 ui_w() { # 规则线宽度: 跟随终端, 夹在 [36,66]
     # 注意: tput cols 在命令替换子 shell 中依然能读到真实宽度 (ncurses 会退回 /dev/tty),
@@ -425,7 +474,7 @@ active_unit() { # 实际承载本客户端的 unit 名
 }
 do_service_install() { # 生成常驻 systemd unit
     have_systemd || { print_warn "无 systemd, 启动时使用临时 unit (重启后失效)"; return 0; }
-    mkdir -p "$CLIENT_ROOT"
+    mkdir -p "$CLIENT_ROOT" || return 1
     cat > "/etc/systemd/system/$SB_UNIT_NAME.service" <<EOF
 [Unit]
 Description=SB-Panel sing-box client
@@ -443,7 +492,12 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload
+    local write_rc=$?
+    if (( write_rc != 0 )) || [[ ! -s "/etc/systemd/system/$SB_UNIT_NAME.service" ]]; then
+        print_err "写入 /etc/systemd/system/$SB_UNIT_NAME.service 失败 (权限?)"
+        return 1
+    fi
+    systemctl daemon-reload || { print_err "systemctl daemon-reload 失败"; return 1; }
     systemctl enable -q "$SB_UNIT_NAME" 2>/dev/null || true
     print_ok "已安装 systemd 服务: $SB_UNIT_NAME.service (开机自启)"
 }
@@ -527,9 +581,10 @@ node_count() {
         # 以前只排除了 selector/urltest/direct, 辅助层被算进去了 ——
         # 实测 43 个节点的文件, 面板报 44 个可用节点, 一直差这一个。
         n=$(jq '(.outbounds | map(select(.detour != null) | .detour)) as $dep
-               | [.outbounds[]?
+               | ([.outbounds[]?
                   | select(.type!="selector" and .type!="urltest" and .type!="direct")
-                  | select((.tag as $t | $dep | index($t)) == null)] | length'\
+                  | select((.tag as $t | $dep | index($t)) == null)] | length)
+                 + ((.endpoints // []) | length)'\
              "$f" 2>/dev/null) || n=0
     fi
     [[ "$n" =~ ^[0-9]+$ ]] || n=0
@@ -541,11 +596,19 @@ node_file_count(){ local n=0; for f in "$CLIENT_NODE_DIR"/node-*.json; do [[ -f 
 # ---------- 卸载 ----------
 # 服务端有 uninstall.sh, 客户端此前没有卸载入口 —— 换机/重装时只能手工清理。
 # 这里补上, 与服务端行为对齐: 停服务 -> 删 unit -> 删目录 -> 删入口脚本。
-do_uninstall() {
-    print_title "SB-Panel 客户端卸载"
+do_uninstall() { # [--yes|--force] 免确认全删; 任何一步真失败都非零退出
+    local force=0 arg
+    for arg in "$@"; do
+        case "$arg" in
+            --yes|--force|-y) force=1 ;;
+            *) print_err "uninstall: 未知参数 $arg (只支持 --yes/--force)"; return 2 ;;
+        esac
+    done
+    local sub_unit="${SUB_UNIT:-sb-client-sub}"
+    ui_title "SB-Panel 客户端卸载"
     echo "将停止/移除:" >&2
-    echo "  - 服务 $SB_UNIT_NAME / $SB_UNIT_ADHOC" >&2
-    echo "  - /etc/systemd/system/$SB_UNIT_NAME.service" >&2
+    echo "  - 服务 $SB_UNIT_NAME / $SB_UNIT_ADHOC / $sub_unit (含配置分发)" >&2
+    echo "  - /etc/systemd/system/{$SB_UNIT_NAME,$SB_UNIT_ADHOC,$sub_unit}.service" >&2
     echo "  - $CLIENT_ROOT (内核/节点/配置/Web UI)" >&2
     echo "  - /usr/local/bin/sb-client" >&2
     echo "  - /etc/sb-client.env" >&2
@@ -554,29 +617,90 @@ do_uninstall() {
     echo "  - 本机其它服务 (xray/mihomo/docker 等) 均不动" >&2
     echo "  - 本机其它代理/面板目录均不动" >&2
     echo "" >&2
-    local a
-    read -r -p "确认执行完整卸载? 输入 yes 继续: " a
-    [[ "$(echo "$a" | tr A-Z a-z)" == "yes" ]] || { print_warn "已取消"; return 1; }
-    local s
-    for s in "$SB_UNIT_NAME" "$SB_UNIT_ADHOC"; do
-        systemctl stop "$s" 2>/dev/null || true
-        systemctl disable "$s" 2>/dev/null || true
-        rm -f "/etc/systemd/system/$s.service"
-    done
-    systemctl daemon-reload 2>/dev/null
-    print_ok "systemd 单元已清除"
-    local b
-    read -r -p "是否删除 $CLIENT_ROOT 目录 (内核/节点/配置/UI)? [y/N]: " b
-    case "$(echo "$b" | tr A-Z a-z)" in
-        y*|yes*)
-            rm -rf "$CLIENT_ROOT" && print_ok "已删除 $CLIENT_ROOT"
-            rm -f /usr/local/bin/sb-client /etc/sb-client.env
-            print_ok "已删除 /usr/local/bin/sb-client"
-            ;;
-        *) print_warn "保留: $CLIENT_ROOT (可手动恢复)" ;;
+    # 防误删: CLIENT_ROOT 必须是足够深的绝对路径才允许 rm -rf。
+    case "$CLIENT_ROOT" in
+        ""|"/"|"/opt"|"/usr"|"/etc"|"/home"|"/root"|"/var"|"/tmp")
+            print_err "CLIENT_ROOT=$CLIENT_ROOT 过于危险, 拒绝卸载删除"; return 1 ;;
+        /*) ;;
+        *) print_err "CLIENT_ROOT=$CLIENT_ROOT 不是绝对路径, 拒绝卸载删除"; return 1 ;;
     esac
+    local delete_root=0
+    if (( force )); then
+        delete_root=1
+        print_warn "--yes/--force: 免确认, 执行完整卸载 (含 $CLIENT_ROOT)"
+    else
+        local a
+        read -r -p "确认执行完整卸载? 输入 yes 继续: " a || a=""
+        [[ "$(printf '%s' "$a" | tr 'A-Z' 'a-z')" == "yes" ]] \
+            || { print_warn "已取消"; return 1; }
+    fi
+    local rc=0 s
+    # 先杀无 systemd 时的配置分发临时进程 (pid 文件在 CLIENT_ROOT 里,
+    # 删目录前必须先处理, 否则进程成孤儿继续占端口发配置)。
+    local sub_pid_file="${SUB_PID_FILE:-$CLIENT_ROOT/share-state/sub.pid}"
+    if [[ -s "$sub_pid_file" ]]; then
+        local spid; spid=$(cat "$sub_pid_file" 2>/dev/null)
+        if [[ "$spid" =~ ^[0-9]+$ ]] && kill -0 "$spid" 2>/dev/null; then
+            if tr '\0' ' ' < "/proc/$spid/cmdline" 2>/dev/null | grep -q "sub_server"; then
+                kill "$spid" 2>/dev/null || rc=1
+                sleep 1
+                kill -0 "$spid" 2>/dev/null && { kill -9 "$spid" 2>/dev/null || rc=1; }
+            fi
+        fi
+    fi
+    # 三个 unit 一起删: 主服务、临时 unit、配置分发 unit。
+    # 以前只删前两个, 分发服务 sb-client-sub 会留下来继续发配置。
+    for s in "$SB_UNIT_NAME" "$SB_UNIT_ADHOC" "$sub_unit"; do
+        if have_systemd; then
+            if systemctl is-active --quiet "$s" 2>/dev/null; then
+                systemctl stop "$s" 2>/dev/null || { print_err "停止 $s 失败"; rc=1; }
+            fi
+            if [[ -f "/etc/systemd/system/$s.service" ]] \
+               && systemctl is-enabled --quiet "$s" 2>/dev/null; then
+                systemctl disable "$s" 2>/dev/null || { print_err "禁用 $s 失败"; rc=1; }
+            fi
+        fi
+        rm -f "/etc/systemd/system/$s.service" 2>/dev/null
+        if [[ -e "/etc/systemd/system/$s.service" ]]; then
+            print_err "删除 /etc/systemd/system/$s.service 失败"; rc=1
+        fi
+    done
+    if have_systemd; then
+        systemctl daemon-reload 2>/dev/null \
+            || { print_err "systemctl daemon-reload 失败"; rc=1; }
+    fi
+    (( rc == 0 )) && print_ok "systemd 单元已清除 (含配置分发 $sub_unit)"
+    if (( ! force )); then
+        local b
+        read -r -p "是否删除 $CLIENT_ROOT 目录 (内核/节点/配置/UI)? [y/N]: " b || b=""
+        case "$(printf '%s' "$b" | tr 'A-Z' 'a-z')" in
+            y*|yes*) delete_root=1 ;;
+            *) print_warn "保留: $CLIENT_ROOT (可手动恢复)" ;;
+        esac
+    fi
+    if (( delete_root )); then
+        if [[ -e "$CLIENT_ROOT" ]]; then
+            rm -rf "$CLIENT_ROOT" 2>/dev/null
+            if [[ -e "$CLIENT_ROOT" ]]; then
+                print_err "删除 $CLIENT_ROOT 失败"; rc=1
+            else
+                print_ok "已删除 $CLIENT_ROOT"
+            fi
+        fi
+        rm -f /usr/local/bin/sb-client /etc/sb-client.env 2>/dev/null
+        if [[ -e /usr/local/bin/sb-client || -e /etc/sb-client.env ]]; then
+            print_err "删除 /usr/local/bin/sb-client 或 /etc/sb-client.env 失败"; rc=1
+        else
+            print_ok "已删除 /usr/local/bin/sb-client 与 /etc/sb-client.env"
+        fi
+    fi
     echo
+    if (( rc != 0 )); then
+        print_err "SB-Panel 客户端卸载未完全成功 (见上), 请手动清理残留"
+        return 1
+    fi
     print_ok "SB-Panel 客户端卸载完成 (本机其它服务未受影响)"
+    return 0
 }
 
 do_install() {
@@ -606,11 +730,34 @@ do_install() {
         if curl -fsSL --max-time 300 "$url" -o "$CLIENT_ROOT/core/core.tgz" 2>/dev/null; then ok=1; break; fi
     done
     [[ "$ok" == 1 ]] || { print_err "内核下载失败 (试过 glibc/generic/musl 命名)"; return 1; }
-    tar -xzf "$CLIENT_ROOT/core/core.tgz" -C "$CLIENT_ROOT/core" --strip-components=1 "sing-box-${vn}-linux-${arch}${libc_suffix}/sing-box" \
-        || { print_err "解包失败"; return 1; }
+    # 整包解到临时目录再挑文件。以前只解 sing-box 一个文件, 把同包的
+    # libcronet.so 丢掉了 —— 带 naive/cronet 的构建运行时要加载它,
+    # 缺了就是节点起不来/内核直接报找不到共享库。libcronet.so 必须
+    # 与 sing-box 放在同一目录保留下来。
+    local xtmp; xtmp=$(mktemp -d "$CLIENT_ROOT/core/.extract.XXXXXX") \
+        || { print_err "创建解包临时目录失败"; return 1; }
+    if ! tar -xzf "$CLIENT_ROOT/core/core.tgz" -C "$xtmp" --strip-components=1; then
+        print_err "解包失败"; rm -rf "$xtmp"; return 1
+    fi
     rm -f "$CLIENT_ROOT/core/core.tgz"
+    if [[ ! -f "$xtmp/sing-box" ]]; then
+        print_err "解包后没有 sing-box 二进制"; rm -rf "$xtmp"; return 1
+    fi
+    mv -f "$xtmp/sing-box" "$CLIENT_BIN" \
+        || { print_err "安装 sing-box 二进制失败"; rm -rf "$xtmp"; return 1; }
+    if [[ -f "$xtmp/libcronet.so" ]]; then
+        mv -f "$xtmp/libcronet.so" "$(dirname "$CLIENT_BIN")/libcronet.so" \
+            || { print_err "保留 libcronet.so 失败"; rm -rf "$xtmp"; return 1; }
+        chmod 755 "$(dirname "$CLIENT_BIN")/libcronet.so" 2>/dev/null || true
+        print_ok "已保留 libcronet.so: $(dirname "$CLIENT_BIN")/libcronet.so"
+    else
+        print_warn "该内核包不含 libcronet.so (musl/generic 构建可能没有), 已跳过"
+    fi
+    rm -rf "$xtmp"
     chmod +x "$CLIENT_BIN" 2>/dev/null || true
-    print_ok "client 内核: $($CLIENT_BIN version 2>/dev/null | head -1)"
+    local kver; kver=$("$CLIENT_BIN" version 2>/dev/null | head -1)
+    [[ -n "$kver" ]] || { print_err "内核已解包但无法运行: $CLIENT_BIN version 无输出"; return 1; }
+    print_ok "client 内核: $kver"
 }
 
 gen_clash_secret() {
@@ -710,19 +857,66 @@ do_init() {
 
 # 读 nodes/*.json 聚合 selector + urltest
 regen_selector() {
-    python3 - "$CLIENT_ROOT/nodes" "$CLIENT_CONF/90-outbounds.json" "$SUBS_FILE" <<'PYGEN'
+    python3 - "$CLIENT_NODE_DIR" "$CLIENT_CONF/90-outbounds.json" "$SUBS_FILE" <<'PYGEN'
 import json,sys,glob,os
 ndir,ofile=sys.argv[1],sys.argv[2]
 subfile=sys.argv[3] if len(sys.argv)>3 else ""
-obs=[]
-# 按 tag 去重: 同名 outbound 出现两次, 内核会直接拒绝启动
+obs=[]; eps=[]
+# 按 tag 去重: 同名 outbound/endpoint 出现两次, 内核会直接拒绝启动
 # ("duplicate outbound/endpoint tag"), 表现为配置检查 FATAL 而查不出原因。
-seen=set()
+# PROXY/AUTO 是下面 selector/urltest 的保留 tag, 节点撞名只能跳过并警告,
+# 否则同样整份 FATAL。
+seen={"PROXY","AUTO"}
+def _wg_ep(o):
+    peer={"address":o.get("server"),"port":o.get("server_port"),
+          "public_key":o.get("peer_public_key") or o.get("public_key"),
+          "allowed_ips":o.get("allowed_ips") or ["0.0.0.0/0","::/0"]}
+    addr=o.get("local_address") or o.get("address") or []
+    if not (o.get("tag") and peer["address"] and peer["port"]
+            and peer["public_key"] and o.get("private_key") and addr):
+        return None
+    ep={"type":"wireguard","tag":o["tag"],"address":addr,
+        "private_key":o["private_key"],"peers":[peer]}
+    if o.get("mtu"): ep["mtu"]=o["mtu"]
+    return ep
 for f in sorted(glob.glob(os.path.join(ndir,"node-*.json"))):
-    j=json.load(open(f))
-    for o in j.get("outbounds",[]):
-        if o.get("tag") in seen: continue
-        seen.add(o.get("tag")); obs.append(o)
+    try:
+        j=json.load(open(f))
+    except Exception as e:
+        # 单个坏节点文件只跳过它并警告, 不能让整份聚合生成不出来。
+        sys.stderr.write("[regen] 跳过坏节点文件 %s: %s\n" % (f, e))
+        continue
+    if not isinstance(j,dict):
+        sys.stderr.write("[regen] 跳过坏节点文件 %s: 不是 JSON 对象\n" % f)
+        continue
+    for o in j.get("outbounds",[]) or []:
+        if not isinstance(o,dict) or not o.get("tag"):
+            sys.stderr.write("[regen] 跳过坏 outbound (缺 tag): %s\n" % f)
+            continue
+        t=str(o.get("type") or "").lower()
+        if t in ("ssr","shadowsocksr"):
+            sys.stderr.write("[regen] SSR 不支持, 已跳过节点 %s "
+                             "(sing-box 无 shadowsocksr outbound)\n" % o["tag"])
+            continue
+        if o["tag"] in seen:
+            sys.stderr.write("[regen] 跳过重复/保留 tag: %s\n" % o["tag"])
+            continue
+        if t=="wireguard":
+            # 旧式 wireguard outbound -> endpoints[], 不再原样聚合。
+            ep=_wg_ep(o)
+            if ep is None:
+                sys.stderr.write("[regen] WireGuard 字段不全, 已跳过: %s\n" % o["tag"])
+                continue
+            seen.add(o["tag"]); eps.append(ep); continue
+        seen.add(o["tag"]); obs.append(o)
+    for e in j.get("endpoints",[]) or []:
+        if not isinstance(e,dict) or not e.get("tag") or not e.get("type"):
+            sys.stderr.write("[regen] 跳过坏 endpoint (缺 type/tag): %s\n" % f)
+            continue
+        if e["tag"] in seen:
+            sys.stderr.write("[regen] 跳过重复/保留 tag: %s\n" % e["tag"])
+            continue
+        seen.add(e["tag"]); eps.append(e)
 # ---- sing-box 1.14.6+: 规则引用的出站必须显式存在 ----
 # 下面 route.rules 里有 {"ip_is_private": True, "outbound": "direct"},
 # 但节点出站里没有 tag=direct。旧内核(<=1.14.3)不校验 / 会自动补隐式
@@ -735,7 +929,8 @@ if not any(o.get("tag") == "direct" for o in obs):
     seen.add("direct")
 htags=set(o["detour"] for o in obs if o.get("detour"))
 tags=[o["tag"] for o in obs if o.get("type")!="direct" and o["tag"] not in htags]
-tags=tags or [o["tag"] for o in obs]
+tags=tags+[e["tag"] for e in eps]
+tags=tags or [o["tag"] for o in obs if o.get("type")!="direct"]
 
 # ---- 按订阅分组 ----
 # 节点一多 (自家 + 好几条外部订阅, 轻松 60+), PROXY 里平铺着选起来很痛苦。
@@ -790,6 +985,12 @@ if use_groups:
 else:
     gsel=[]; proxy_items=tags; auto_items=tags
 
+# AUTO (urltest) 必须进 PROXY selector 成为可选项: 以前 AUTO 只生成
+# 不挂到 PROXY 上, Web UI / switch 里根本选不到它, 自动测速形同虚设。
+# default 仍是第一个分组/节点, 不改变既有默认行为。
+if tags and "AUTO" not in proxy_items:
+    proxy_items=list(proxy_items)+["AUTO"]
+
 if not tags:
     cfg={"outbounds":[]}
 else:
@@ -819,27 +1020,28 @@ else:
                   {"port":[135,137,138,139,5353],"action":"reject"},
                   {"network":"udp","port":443,"action":"reject"}
                 ]}}
-json.dump(cfg,open(ofile,"w"),indent=2)
+if eps and tags: cfg["endpoints"]=eps
+os.makedirs(os.path.dirname(ofile) or ".",exist_ok=True)
+_tmp=ofile+".tmp"
+with open(_tmp,"w") as _fh: json.dump(cfg,_fh,indent=2)
+os.replace(_tmp,ofile)
 PYGEN
 }
 
 # ---------- 变更后应用 (软重载优先, 失败再重启) ----------
-apply_change() { # $1=说明 ; 0=成功
+apply_change() { # $1=说明 ; 0=成功 (配置已生效且服务验活)
     local what="${1:-配置}"
     load_effective
     if ! cfg_check >/tmp/.sbapply.$$ 2>&1; then
         print_err "$what 之后配置检查未通过, 未应用到运行中的服务:"
         tail -2 /tmp/.sbapply.$$ >&2; rm -f /tmp/.sbapply.$$
-        # 自动恢复最后一次可正常运行的配置和服务
-        if restore_last_good >/dev/null 2>&1; then
-            regen_selector >/dev/null 2>&1 || true
+        # 自动恢复最后一次可正常运行的配置; restore_last_good 自带
+        # regen + cfg_check + 重启验活, 这里只看它的真实结果。
+        if restore_last_good; then
             gen_sub_config >/dev/null 2>&1 || true
-            if cfg_check >/dev/null 2>&1; then
-                if [[ -n "$(find_sb_pid || true)" ]]; then do_reload >/dev/null 2>&1 || do_restart >/dev/null 2>&1 || true; else do_start >/dev/null 2>&1 || true; fi
-                print_warn "已恢复上一次可正常运行的配置和服务"
-            else
-                print_err "恢复后配置仍异常, 请手动检查"
-            fi
+            print_warn "已恢复上一次可正常运行的配置和服务"
+        else
+            print_err "恢复 last-good 失败, 请手动检查配置与服务"
         fi
         return 1
     fi
@@ -850,30 +1052,35 @@ apply_change() { # $1=说明 ; 0=成功
         gen_sub_config >/dev/null 2>&1 || \
             print_warn "配置分发订阅文件刷新失败 (不影响本机服务)"
     fi
+    local started=0
     if [[ -n "$(find_sb_pid || true)" ]]; then
         if do_reload; then
-            save_last_good >/dev/null 2>&1 || true
-            print_ok "$what 已生效 (已重启)"; return 0
+            started=1
+        else
+            print_warn "软重载未成功, 改为重启"
         fi
-        print_warn "软重载未成功, 改为重启"
     fi
-    if do_start; then
-        save_last_good >/dev/null 2>&1 || true
-        print_ok "$what 已生效 (已启动服务)"; return 0
-    else
-        print_err "启动失败"
-        if restore_last_good >/dev/null 2>&1; then
-            regen_selector >/dev/null 2>&1 || true
-            gen_sub_config >/dev/null 2>&1 || true
-            if cfg_check >/dev/null 2>&1; then
-                if [[ -n "$(find_sb_pid || true)" ]]; then do_reload >/dev/null 2>&1 || do_restart >/dev/null 2>&1 || true; else do_start >/dev/null 2>&1 || true; fi
+    if (( ! started )); then
+        if do_start; then
+            started=1
+        else
+            print_err "启动失败"
+            if restore_last_good; then
+                gen_sub_config >/dev/null 2>&1 || true
                 print_warn "已恢复上一次可正常运行的配置和服务"
             else
-                print_err "恢复后配置仍异常, 请手动检查"
+                print_err "恢复 last-good 失败, 请手动检查配置与服务"
             fi
+            return 1
         fi
-        return 1
     fi
+    # 已生效的配置才更新 last-good; 保存失败要明说 (下次出事可能只能
+    # 恢复到更旧的配置), 但不能把已验活的变更报成失败。
+    if ! save_last_good; then
+        print_warn "$what 已生效, 但保存 last-good 失败 (下次恢复可能回到更旧配置)"
+    fi
+    print_ok "$what 已生效 (服务已重启并验活)"
+    return 0
 }
 
 #!/bin/bash
@@ -1012,7 +1219,7 @@ sub_start() {
 # 无 systemd 时的退路。用 setsid 让它脱离当前会话, 否则面板一退出
 # 进程就被连带回收 (之前用 `&` + disown 就是踩了这个坑)。
 sub_start_ephemeral() {
-    setsid "$SUB_SERVER" --port "$SUB_PORT" --token-file "$SUB_TOKEN_FILE" \
+    setsid python3 "$SUB_SERVER" --port "$SUB_PORT" --token-file "$SUB_TOKEN_FILE" \
         --config-dir "$CLIENT_CONF" >"$SUB_STATE_DIR/sub.log" 2>&1 < /dev/null &
     local p=$!
     disown 2>/dev/null || true
@@ -1076,7 +1283,8 @@ sub_status() {
     ui_kv_ascii "本机地址" "$(sub_host_ip)"
     if [[ -s "$SUB_STATE_DIR/sub.json" ]]; then
         local n
-        n=$(jq '[.outbounds[]?|select(.type!="selector" and .type!="urltest")]|length' \
+        n=$(jq '([.outbounds[]?|select(.type!="selector" and .type!="urltest")]|length)
+                + ((.endpoints // [])|length)' \
             "$SUB_STATE_DIR/sub.json" 2>/dev/null || echo "?")
         ui_kv_ascii "可分发节点" "$n 个"
         ui_kv_ascii "DNS" "$(jq -r '[.dns.servers[]?.tag]|join(", ")' "$SUB_STATE_DIR/sub.json" 2>/dev/null || echo '-')"
@@ -1085,8 +1293,11 @@ sub_status() {
     fi
     echo
     if [[ "$ST" == "运行中" ]]; then
-        printf "  ${CYAN}手机 / Windows 用这个${RESET}  ${DIM}(自带 TUN, 接管全局流量)${RESET}\n"
-        printf "    %s/tun\n" "$(sub_url)"
+        printf "  ${CYAN}手机 (Android) 用这个${RESET}  ${DIM}(自带 TUN + override_android_vpn)${RESET}\n"
+        printf "    %s/tun?platform=android\n" "$(sub_url)"
+        echo
+        printf "  ${CYAN}电脑 (Windows/Linux/macOS) 用这个${RESET}  ${DIM}(自带 TUN, desktop 模板)${RESET}\n"
+        printf "    %s/tun?platform=desktop\n" "$(sub_url)"
         echo
         printf "  ${CYAN}其它客户端用这个${RESET}  ${DIM}(只有节点和 DNS, 入站由客户端自己管)${RESET}\n"
         printf "    %s\n" "$(sub_url)"
@@ -1155,44 +1366,117 @@ _sb_fetch_err() { # <状态码>
 #       避免新订阅异常把原有正常服务搞坏。
 LAST_GOOD_DIR="${CLIENT_ROOT:-/opt/sb-client}/share-state/last-good"
 
-save_last_good() { # 仅在当前配置通过校验时保存
-    [[ -d "$CLIENT_NODE_DIR" ]] || return 0
-    if ! cfg_check >/dev/null 2>&1; then return 1; fi
+save_last_good() { # 仅在当前配置通过校验时保存; 失败返回非零, 调用方不得继续变更
+    # 已有内核+基础配置时, 当前配置必须先通过校验才配叫 last-good;
+    # 校验不过就保留旧备份不动并明确失败 (以前多处调用方 || true 吞掉,
+    # 变更照样继续, 出事时无可恢复)。
+    # 还没初始化 (无内核/无基础配置) 时没有正在跑的配置要保护, 把当前
+    # 节点目录原样快照即可, 不因 cfg_check 无从运行而堵死首次导入。
+    mkdir -p "$CLIENT_ROOT/share-state" 2>/dev/null || return 1
+    if [[ -x "$CLIENT_BIN" && -f "$CLIENT_CONF/00-mixed.json" ]]; then
+        cfg_check >/dev/null 2>&1 || return 1
+    fi
     local tmp; tmp=$(mktemp -d "$CLIENT_ROOT/share-state/.lastgood.XXXXXX") || return 1
     mkdir -p "$tmp/nodes" || { rm -rf "$tmp"; return 1; }
-    cp -a "$CLIENT_NODE_DIR"/. "$tmp/nodes/" || { rm -rf "$tmp"; return 1; }
-    cp -f "$CLIENT_CONF/90-outbounds.json" "$tmp/" || { rm -rf "$tmp"; return 1; }
-    [[ -f "$SUBS_FILE" ]] && { cp -f "$SUBS_FILE" "$tmp/" || { rm -rf "$tmp"; return 1; }; }
-    # 原子替换: 先构建完成, 再替换旧备份
-    rm -rf "$LAST_GOOD_DIR" || { rm -rf "$tmp"; return 1; }
-    mv "$tmp" "$LAST_GOOD_DIR" || { rm -rf "$tmp"; return 1; }
+    if [[ -d "$CLIENT_NODE_DIR" ]]; then
+        cp -a "$CLIENT_NODE_DIR"/. "$tmp/nodes/" 2>/dev/null \
+            || { rm -rf "$tmp"; return 1; }
+    fi
+    if [[ -f "$CLIENT_CONF/90-outbounds.json" ]]; then
+        cp -f "$CLIENT_CONF/90-outbounds.json" "$tmp/" \
+            || { rm -rf "$tmp"; return 1; }
+    fi
+    if [[ -f "$SUBS_FILE" ]]; then
+        cp -f "$SUBS_FILE" "$tmp/" || { rm -rf "$tmp"; return 1; }
+    fi
+    # 原子替换: 先把旧备份 mv 到 tmp 暂存, 再把新备份换上; 换失败就把
+    # 旧备份 mv 回来。以前是 rm -rf 旧备份再 mv, 中途失败/断电就两份
+    # 都没了, 且有一段 last-good 不存在的窗口。
+    local old_tmp=""
+    if [[ -e "$LAST_GOOD_DIR" ]]; then
+        old_tmp="$CLIENT_ROOT/share-state/.lastgood-old.$$.${RANDOM:-0}"
+        rm -rf "$old_tmp" 2>/dev/null
+        mv "$LAST_GOOD_DIR" "$old_tmp" || { rm -rf "$tmp"; return 1; }
+    fi
+    if ! mv "$tmp" "$LAST_GOOD_DIR"; then
+        # 换上失败: 把旧备份原样 mv 回来, 不丢恢复点
+        [[ -n "$old_tmp" && -e "$old_tmp" ]] && mv "$old_tmp" "$LAST_GOOD_DIR" 2>/dev/null
+        rm -rf "$tmp"
+        return 1
+    fi
+    [[ -n "$old_tmp" ]] && rm -rf "$old_tmp"
     return 0
 }
 
-restore_last_good() { # 恢复上一次可正常运行的配置; 返回 0=成功
-    [[ -d "$LAST_GOOD_DIR/nodes" ]] || return 1
+# 变更前保存 last-good 的统一闸门: 保存失败就中止变更, 不带病继续。
+require_last_good() { # $1=动作说明
+    if save_last_good; then return 0; fi
+    print_err "保存 last-good (上一次可正常运行的配置) 失败, 已中止${1:-变更}: 当前配置可能已损坏, 继续变更将无可恢复"
+    return 1
+}
+
+restore_last_good() { # 恢复上一次可正常运行的配置; 恢复后 cfg_check + 重启验活
+    [[ -d "$LAST_GOOD_DIR/nodes" ]] || { print_err "没有 last-good 备份可恢复"; return 1; }
+    mkdir -p "$CLIENT_ROOT/share-state" "$(dirname "$CLIENT_NODE_DIR")" 2>/dev/null || return 1
     local tmpcur; tmpcur=$(mktemp -d "$CLIENT_ROOT/share-state/.restore.XXXXXX") || return 1
-    # 先移走当前节点目录, 失败可回滚
+    # 先在暂存区备好要恢复的节点, 再原子换入: 先 mv 当前节点目录到 tmp,
+    # 再 mv 暂存目录就位; 任一步失败把当前目录 mv 回来。
+    mkdir -p "$tmpcur/newnodes" || { rm -rf "$tmpcur"; return 1; }
+    if ! cp -a "$LAST_GOOD_DIR/nodes"/. "$tmpcur/newnodes/" 2>/dev/null; then
+        rm -rf "$tmpcur"; print_err "恢复 last-good 失败: 复制备份节点出错"; return 1
+    fi
+    # 订阅注册表同样先备份当前版, 恢复失败可回滚
+    [[ -f "$SUBS_FILE" ]] && cp -f "$SUBS_FILE" "$tmpcur/subs.bak" 2>/dev/null
+    local had_nodes=0
     if [[ -d "$CLIENT_NODE_DIR" ]]; then
-        mv "$CLIENT_NODE_DIR" "$tmpcur/oldnodes" || { rm -rf "$tmpcur"; return 1; }
+        mv "$CLIENT_NODE_DIR" "$tmpcur/oldnodes" \
+            || { rm -rf "$tmpcur"; print_err "恢复 last-good 失败: 移走当前节点目录出错"; return 1; }
+        had_nodes=1
     fi
-    mkdir -p "$CLIENT_NODE_DIR" || { mv "$tmpcur/oldnodes" "$CLIENT_NODE_DIR" 2>/dev/null; rm -rf "$tmpcur"; return 1; }
-    if ! cp -a "$LAST_GOOD_DIR/nodes"/. "$CLIENT_NODE_DIR/"; then
-        rm -rf "$CLIENT_NODE_DIR"
-        mv "$tmpcur/oldnodes" "$CLIENT_NODE_DIR" 2>/dev/null || true
-        rm -rf "$tmpcur"
-        return 1
+    if ! mv "$tmpcur/newnodes" "$CLIENT_NODE_DIR"; then
+        (( had_nodes )) && mv "$tmpcur/oldnodes" "$CLIENT_NODE_DIR" 2>/dev/null
+        rm -rf "$tmpcur"; print_err "恢复 last-good 失败: 换入备份节点出错"; return 1
     fi
+    # 订阅注册表: 备份里有就原子换入, 没有就删掉现有的 (与快照一致,
+    # 否则会留下指向已恢复掉节点的孤儿订阅记录)
     if [[ -f "$LAST_GOOD_DIR/subscriptions.json" ]]; then
-        if ! cp -f "$LAST_GOOD_DIR/subscriptions.json" "$SUBS_FILE"; then
+        local subs_tmp="$SUBS_FILE.restore.$$"
+        if ! cp -f "$LAST_GOOD_DIR/subscriptions.json" "$subs_tmp" 2>/dev/null \
+           || ! mv -f "$subs_tmp" "$SUBS_FILE"; then
+            rm -f "$subs_tmp"
             rm -rf "$CLIENT_NODE_DIR"
-            mv "$tmpcur/oldnodes" "$CLIENT_NODE_DIR" 2>/dev/null || true
-            rm -rf "$tmpcur"
+            (( had_nodes )) && mv "$tmpcur/oldnodes" "$CLIENT_NODE_DIR" 2>/dev/null
+            [[ -f "$tmpcur/subs.bak" ]] && cp -f "$tmpcur/subs.bak" "$SUBS_FILE" 2>/dev/null
+            rm -rf "$tmpcur"; print_err "恢复 last-good 失败: 订阅注册表换入出错, 已回滚"
             return 1
         fi
+    else
+        rm -f "$SUBS_FILE"
     fi
     rm -rf "$tmpcur"
-    regen_selector >/dev/null 2>&1 || true
+    # 恢复后必须验: 重建聚合 -> cfg_check -> 重启 -> 验 active/端口。
+    # 以前只换文件就报成功, 运行中的内核还拿着坏配置/旧配置, 面板却说
+    # 已恢复。cfg_check 不过时不重启 (别把还在跑的旧进程也弄死)。
+    if ! regen_selector; then
+        print_err "恢复 last-good 后重建配置失败"; return 1
+    fi
+    if [[ -x "$CLIENT_BIN" && -f "$CLIENT_CONF/00-mixed.json" ]]; then
+        if ! cfg_check >/tmp/.sbrestore.$$ 2>&1; then
+            print_err "恢复 last-good 后配置检查仍未通过, 未重启服务:"
+            tail -2 /tmp/.sbrestore.$$ >&2; rm -f /tmp/.sbrestore.$$
+            return 1
+        fi
+        rm -f /tmp/.sbrestore.$$
+        if ! do_restart; then
+            print_err "恢复 last-good 后重启服务失败"; return 1
+        fi
+        if ! verify_service_alive; then
+            print_err "恢复 last-good 后服务未验活 (未 active 或端口未监听)"; return 1
+        fi
+        print_ok "已恢复上一次可正常运行的配置并重启验活"
+    else
+        print_warn "已恢复 last-good 节点文件 (内核/基础配置未就绪, 未重启验活)"
+    fi
     return 0
 }
 
@@ -1201,7 +1485,18 @@ _add_node_impl() {
     local src="$1"
     [[ -n "$src" ]] || { print_err "用法: client.sh add <share-url|节点 URI|本地配置文件>"; return 1; }
     # 导入前保存最后一次可正常运行的配置, 失败时由包装器恢复。
-    save_last_good >/dev/null 2>&1 || true
+    # 保存失败绝不继续变更 (以前 || true 吞掉, 出事时无可恢复)。
+    # update_node/sub_update_one 已在整批开始前保存过并置标志, 这里不
+    # 重复保存 —— 否则中途成功一批就把恢复点覆盖成中间状态。
+    SB_ADD_NO_RESTORE=""
+    if [[ "${SB_LAST_GOOD_SAVED:-}" != "1" ]]; then
+        if ! require_last_good "导入"; then
+            SB_ADD_NO_RESTORE=1
+            return 1
+        fi
+    fi
+    mkdir -p "$CLIENT_ROOT/share-state" "$CLIENT_NODE_DIR" 2>/dev/null || {
+        print_err "无法创建 $CLIENT_ROOT/share-state 或 $CLIENT_NODE_DIR"; return 1; }
     # 本次导入的节点 tag, 供后面反推订阅前缀。必须在每次 add_node 开头清空 ——
     # 否则上一批的 tag 会混进来, 前缀取错。
     IMPORTED_TAGS=""
@@ -1283,15 +1578,18 @@ _add_node_impl() {
         local cargs=("$tmp")
         [[ -n "$prefix" ]] && cargs+=(--prefix "$prefix")
         python3 "$SB_TO_SB" "${cargs[@]}" > "$conv" 2>"$cerr"
+        local conv_rc=$?
         local rep; rep=$(cat "$cerr" 2>/dev/null)
-        if [[ ! -s "$conv" ]] || [[ "$(jq '.outbounds|length' "$conv" 2>/dev/null || echo 0)" == "0" ]]; then
+        # WireGuard 转换结果在 endpoints[] 里, 计数必须把 endpoints 算上,
+        # 否则纯 WG 订阅会被判成 0 节点。转换器全部坏时退出 1, 同样走这里。
+        if (( conv_rc != 0 )) || [[ ! -s "$conv" ]] || [[ "$(jq '((.outbounds//[])|length)+((.endpoints//[])|length)' "$conv" 2>/dev/null || echo 0)" == "0" ]]; then
             rm -f "$tmp"; print_err "无法识别的订阅格式"
             [[ -n "$rep" ]] && print_msg "${rep}"
             return 1
         fi
         local fmt cnt
         fmt=$(printf '%s' "$rep" | sed -n 's/.*格式=\([^ ]*\).*/\1/p')
-        cnt=$(jq '.outbounds|length' "$conv" 2>/dev/null || echo 0)
+        cnt=$(jq '((.outbounds//[])|length)+((.endpoints//[])|length)' "$conv" 2>/dev/null || echo 0)
         print_ok "识别为 ${fmt:-未知} 格式, 转换出 $cnt 个节点"
         # ★ 转换器**跳过了什么**必须回显, 不只在"整份转换出 0 个节点"的时候。
         #   原来 `rep` 只在上面那个失败分支里打印 —— 于是"部分成功"时, 被丢掉的
@@ -1332,12 +1630,14 @@ _add_node_impl() {
                  | .outbounds[]
                  | select(.type != "selector" and .type != "urltest" and .type != "direct")
                  | select((.tag as $t | $deps | index($t)) == null)'
-      n_count=$(jq "[$HELPER_JQ] | length" "$tmp" 2>/dev/null || echo 1)
+      n_count=$(jq "([$HELPER_JQ] | length) + ((.endpoints // []) | length)" "$tmp" 2>/dev/null || echo 1)
+    local import_rc=0
     if (( n_count <= 1 )); then
-        import_one_outbound "$tmp"
+        import_one_outbound "$tmp" || import_rc=$?
     else
         local n=0 t tags
-          tags=$(jq -r "$HELPER_JQ | .tag" "$tmp" 2>/dev/null)
+          tags=$(jq -r "$HELPER_JQ | .tag" "$tmp" 2>/dev/null
+                 jq -r '(.endpoints // [])[] | .tag' "$tmp" 2>/dev/null)
         # 必须逐行读 tag, **不能**写 `for t in $tags`: 分享链接里的节点名带空格和
         # emoji（RN 服务端自己生成的就是 "🇺🇸 rn vless01-TLS-CDN"）, for 会按空格把它
         # 拆成好几个假 tag; 每个假 tag 都 select 不到出站 → jq 整个表达式无输出 →
@@ -1366,10 +1666,12 @@ _add_node_impl() {
               # server=null 且引用不存在 outbound 的坏配置 —— 内核启动即报
               # "dependency[X-out] not found", 表现为该节点连不上。
               jq --arg t "$t" '
-                  [.outbounds[] | select(.tag == $t)] as $main
-                  | (.outbounds[] | select(.tag == $t) | .detour) as $dep
-                  | (if $dep == null then [] else [.outbounds[] | select(.tag == $dep)] end) as $helper
-                  | {outbounds: ($helper + $main)}
+                  [.outbounds[]? | select(.tag == $t)] as $main
+                  | ([.outbounds[]? | select(.tag == $t) | .detour][0] // null) as $dep
+                  | (if $dep == null then [] else [.outbounds[]? | select(.tag == $dep)] end) as $helper
+                  | ([(.endpoints // [])[] | select(.tag == $t)]) as $eps
+                  | ({outbounds: ($helper + $main)}
+                     + (if ($eps|length) > 0 then {endpoints: $eps} else {} end))
               ' "$tmp" > "$CLIENT_NODE_DIR/node-$t.json"
             echo "$src" > "$CLIENT_NODE_DIR/node-$t.txt"
             echo "{\"tag\":\"$t\",\"source\":\"share\",\"imported_at\":\"$(date -Is)\"}" > "$CLIENT_NODE_DIR/node-$t.meta"
@@ -1381,9 +1683,17 @@ _add_node_impl() {
           done < <(jq -r '.outbounds[] | select(.type == "selector" or .type == "urltest" or .type == "direct") | .tag' "$tmp" 2>/dev/null
                    jq -r '(.outbounds | map(select(.detour != null) | .detour)) as $deps | .outbounds[] | select((.tag as $t | $deps | index($t)) != null) | .tag' "$tmp" 2>/dev/null)
         rm -f "$tmp"
-        regen_selector
-        print_ok "已导入 $n 个节点 (单个链接全量分享); 现 $(node_count) 个可用节点"
+        if (( n == 0 )); then
+            print_err "没有节点被导入 (全部重复或无效)"
+            import_rc=1
+        else
+            regen_selector || import_rc=$?
+            (( import_rc == 0 )) && print_ok "已导入 $n 个节点 (单个链接全量分享); 现 $(node_count) 个可用节点"
+        fi
     fi
+    # 导入失败必须如实返回, 不能被后面的登记逻辑吞成成功 (以前
+    # import_one_outbound 失败后函数仍返回 0, CLI 还 apply 报生效)。
+    (( import_rc == 0 )) || return "$import_rc"
 
     # 自家 share 的登记 (外部订阅在转换分支里已经登记过了)。
     #
@@ -1436,16 +1746,23 @@ _add_node_impl() {
 add_node() { # 包装器: 失败时自动恢复最后一次可正常运行的配置
     _add_node_impl "$@"; local rc=$?
     if (( rc != 0 )); then
-        restore_last_good >/dev/null 2>&1 || true
-        print_warn "导入失败, 已恢复上一次可正常运行的配置"
+        if [[ "${SB_ADD_NO_RESTORE:-}" == "1" ]]; then
+            # last-good 保存闸门中止: 根本没开始变更, 不做无谓恢复/重启
+            print_warn "导入未开始 (last-good 保存失败), 现有配置未被改动"
+        elif restore_last_good; then
+            print_warn "导入失败, 已恢复上一次可正常运行的配置"
+        else
+            print_err "导入失败, 且恢复 last-good 也失败, 请手动检查"
+        fi
     fi
     return $rc
 }
 
 import_one_outbound() {
     local tmp="$1" tag
-    tag=$(jq -r '.outbounds[0].tag // empty' "$tmp" 2>/dev/null)
-    [[ -n "$tag" ]] || { rm -f "$tmp"; print_err "配置无 outbound"; return 1; }
+    tag=$(jq -r '([.outbounds[]?|select(.type!="selector" and .type!="urltest" and .type!="direct")][0].tag)
+                  // (.endpoints[0].tag) // (.outbounds[0].tag) // empty' "$tmp" 2>/dev/null)
+    [[ -n "$tag" ]] || { rm -f "$tmp"; print_err "配置无 outbound/endpoint"; return 1; }
     # 重复节点名称检测: 不允许静默覆盖原有节点。
     # 更新模式下允许覆盖。
     if [[ -z "${SB_UPDATE_MODE:-}" ]] && [[ -f "$CLIENT_NODE_DIR/node-$tag.json" ]]; then
@@ -1454,11 +1771,14 @@ import_one_outbound() {
         return 1
     fi
     IMPORTED_TAGS="$IMPORTED_TAGS $tag"
-    jq '{outbounds}' "$tmp" > "$CLIENT_NODE_DIR/node-$tag.json"
+    jq '({outbounds: (.outbounds // [])}
+         + (if ((.endpoints // [])|length) > 0 then {endpoints: .endpoints} else {} end))' \
+        "$tmp" > "$CLIENT_NODE_DIR/node-$tag.json" \
+        || { rm -f "$tmp"; print_err "写入节点文件失败: $tag"; return 1; }
     echo "$IF_SOURCE" > "$CLIENT_NODE_DIR/node-$tag.txt"
     echo "{\"tag\":\"$tag\",\"source\":\"share\",\"imported_at\":\"$(date -Is)\"}" > "$CLIENT_NODE_DIR/node-$tag.meta"
     rm -f "$tmp"
-    regen_selector
+    regen_selector || { print_err "重建配置失败"; return 1; }
     print_ok "节点 $tag 已导入; 共 $(node_count) 个可用节点"
 }
 
@@ -1540,7 +1860,12 @@ sub_update_one() {
     pre=$(subs_get "$sid" | jq -r '.prefix // empty')
     nm=$(subs_get "$sid" | jq -r '.name // empty')
     print_msg "更新订阅「$nm」..."
-    save_last_good >/dev/null 2>&1 || true
+    # last-good 保存失败不继续变更; 整批只在开始时保存一次。
+    if [[ "${SB_LAST_GOOD_SAVED:-}" != "1" ]]; then
+        require_last_good "更新订阅" || return 1
+        export SB_LAST_GOOD_SAVED=1
+        local _own_last_good=1
+    fi
 
     # 先备份旧节点, **拉取成功才替换**。
     #
@@ -1590,24 +1915,35 @@ sub_update_one() {
             regen_selector >/dev/null 2>&1 || true
             print_warn "拉取失败, 已还原该订阅原有的 ${#old[@]} 个节点"
         else
-            restore_last_good >/dev/null 2>&1 || true
+            restore_last_good || print_err "恢复 last-good 失败, 请手动检查"
         fi
         rc=1
     fi
     unset SB_SUBS_PREFIX SB_UPDATE_MODE
+    [[ "${_own_last_good:-}" == "1" ]] && unset SB_LAST_GOOD_SAVED
     rm -rf "$bdir"
     return $rc
 }
 
-sub_update_all() {
+sub_update_all() { # 0=全部成功 5=部分失败 1=全部失败/无订阅/应用失败
+    require_last_good "更新全部订阅" || return 1
+    export SB_LAST_GOOD_SAVED=1
     local id n=0 bad=0
     while read -r id; do
         [[ -n "$id" ]] || continue
         sub_update_one "$id" && n=$((n+1)) || bad=$((bad+1))
     done < <(jq -r '.subs[]?.id' "$SUBS_FILE" 2>/dev/null)
+    unset SB_LAST_GOOD_SAVED
     if (( n > 0 )); then print_ok "已更新 $n 条订阅"; fi
     if (( bad > 0 )); then print_warn "$bad 条订阅更新失败 (链接可能已过期/用尽)"; fi
-    (( n > 0 )) && { regen_selector; apply_change "订阅已更新"; }
+    if (( n == 0 )); then
+        (( bad == 0 )) && print_warn "没有可更新的订阅"
+        return 1
+    fi
+    regen_selector || return 1
+    apply_change "订阅已更新" || return 1
+    (( bad > 0 )) && return 5
+    return 0
 }
 
 # 补登记: 把**已经存在但没登记**的节点按前缀分组建成订阅条目。
@@ -1692,13 +2028,17 @@ sub_delete_nodes() {
     local sid="$1" pre t n=0
     pre=$(subs_get "$sid" | jq -r '.prefix // empty')
     [[ -n "$pre" ]] || { print_err "订阅记录异常 (无前缀)"; return 1; }
-    for t in "$CLIENT_NODE_DIR"/node-"$pre"-*; do
-        [[ -f "$t" ]] && { rm -f "${t%.json}".*; n=$((n+1)); }
+    for t in "$CLIENT_NODE_DIR"/node-"$pre"-*.json; do
+        [[ -f "$t" ]] && n=$((n+1))
     done
     if (( n == 0 )); then
         print_warn "订阅「$pre」当前没有节点 (可能已被删除)"
-        return 0
+        return 1
     fi
+    require_last_good "删除订阅节点" || return 1
+    for t in "$CLIENT_NODE_DIR"/node-"$pre"-*; do
+        [[ -f "$t" ]] && rm -f "${t%.json}".*
+    done
     print_warn "已删除订阅「$pre」的 $n 个节点; 订阅记录保留, 可随时「更新」重新拉取"
     regen_selector
     print_ok "现 $(node_count) 个可用节点"
@@ -1709,8 +2049,9 @@ sub_delete_one() {
     pre=$(subs_get "$sid" | jq -r '.prefix // empty')
     print_warn "删除订阅「$pre」并同时删除它带的节点 (订阅记录和 URL 也会消失)"
     local w
-    read -r -p "  确认? 输入 yes, 其它任何输入=取消: " w
-    [[ "$w" == "yes" ]] || { print_msg "已取消"; return 0; }
+    read -r -p "  确认? 输入 yes, 其它任何输入=取消: " w || w=""
+    [[ "$w" == "yes" ]] || { print_msg "已取消"; return 1; }
+    require_last_good "删除订阅" || return 1
     for t in "$CLIENT_NODE_DIR"/node-"$pre"-*; do
         [[ -f "$t" ]] && rm -f "${t%.json}".*
     done
@@ -1719,9 +2060,11 @@ sub_delete_one() {
     print_ok "已删除订阅「$pre」, 现 $(node_count) 个可用节点"
 }
 
-update_node() {
+update_node() { # 0=全部成功 5=部分失败 1=全部失败/无可更新来源
     # 同一个 share URL 会被多个节点共用, 必须去重, 否则重复下载会消耗服务端 max_uses
-    save_last_good >/dev/null 2>&1 || true
+    # last-good 保存失败不继续变更; 整批只保存一次, 中途成功不覆盖恢复点。
+    require_last_good "更新节点" || return 1
+    export SB_LAST_GOOD_SAVED=1
     export SB_UPDATE_MODE=1
     local f src done_src=" " n=0 bad=0
     for f in "$CLIENT_NODE_DIR"/node-*.txt; do
@@ -1734,17 +2077,25 @@ update_node() {
         print_msg "重新拉取分享链接 ($shared 个节点共用)"
         if _add_node_impl "$src"; then n=$((n+1)); else bad=$((bad+1)); fi
     done
+    unset SB_UPDATE_MODE SB_LAST_GOOD_SAVED
     if (( n == 0 && bad == 0 )); then
         print_warn "没有可更新的 share 链接 (仅本地导入的节点无法重拉)"
-    elif (( bad > 0 )); then
-        print_warn "$bad 个分享来源拉取失败 (链接可能已过期/用尽), 原有配置保持不变"
+        return 1
     fi
     if (( bad > 0 && n == 0 )); then
-        restore_last_good >/dev/null 2>&1 || true
-        print_warn "更新全部失败, 已恢复上一次可正常运行的配置"
+        print_warn "$bad 个分享来源全部拉取失败 (链接可能已过期/用尽)"
+        if restore_last_good; then
+            print_warn "更新全部失败, 已恢复上一次可正常运行的配置"
+        else
+            print_err "更新全部失败, 且恢复 last-good 也失败, 请手动检查"
+        fi
+        return 1
     fi
-    (( n > 0 )) && print_ok "已更新 $n 个分享来源, 现 $(node_count) 个可用节点"
-    unset SB_UPDATE_MODE
+    print_ok "已更新 $n 个分享来源, 现 $(node_count) 个可用节点"
+    if (( bad > 0 )); then
+        print_warn "$bad 个分享来源拉取失败 (链接可能已过期/用尽), 其余已更新"
+        return 5
+    fi
     return 0
 }
 
@@ -1820,6 +2171,7 @@ add_snell_manual() {
     tag=$(printf '%s' "$tag" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//' | cut -c1-48)
     [[ -n "$tag" ]] || { print_err "节点名无效"; return 1; }
     [[ -f "$CLIENT_NODE_DIR/node-$tag.json" ]] && { print_err "同名节点已存在: $tag"; return 1; }
+    require_last_good "添加 Snell 节点" || return 1
 
     jq -n --arg tag "$tag" --arg srv "$srv" --argjson port "$port" \
           --argjson ver "$cver" --arg psk "$psk" --arg obfs "$obfs" \
@@ -1891,6 +2243,7 @@ add_local_proxy() {
     tag=$(printf '%s' "$tag" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//' | cut -c1-48)
     [[ -n "$tag" ]] || { print_err "节点名无效"; return 1; }
     [[ -f "$CLIENT_NODE_DIR/node-$tag.json" ]] && { print_err "同名节点已存在: $tag"; return 1; }
+    require_last_good "添加简易节点" || return 1
 
     if [[ -n "$user" ]]; then
         jq -n --arg tag "$tag" --arg t "$t" --arg addr "$addr" --argjson port "$port" \
@@ -1987,10 +2340,16 @@ list_nodes() {
               then ($o | map(select((.tag as $t | $dep | index($t)) == null))[0].tag)
               else $first end' "$f" 2>/dev/null)
         tag="${tgs[0]:-}"
+        # WireGuard endpoint 节点文件里可能只有 endpoints[], 没有 outbounds
+        [[ -n "$tag" && "$tag" != "null" ]] \
+            || tag=$(jq -r '(.endpoints[0].tag) // empty' "$f" 2>/dev/null)
         [[ -n "$tag" ]] || continue
-        typ=$(jq -r --arg t "$tag" '.outbounds[]?|select(.tag==$t)|.type // "?"' "$f" 2>/dev/null | head -1)
-        srv=$(jq -r --arg t "$tag" '.outbounds[]?|select(.tag==$t)
-                |((.server//"-")+":"+((.server_port//"-")|tostring))' "$f" 2>/dev/null | head -1)
+        typ=$(jq -r --arg t "$tag" '([.outbounds[]?|select(.tag==$t)|.type]
+                + [(.endpoints // [])[]|select(.tag==$t)|.type])[0] // "?"' "$f" 2>/dev/null | head -1)
+        srv=$(jq -r --arg t "$tag" '([.outbounds[]?|select(.tag==$t)
+                |((.server//"-")+":"+((.server_port//"-")|tostring))]
+                + [(.endpoints // [])[]|select(.tag==$t)
+                |((.peers[0].address//"-")+":"+((.peers[0].port//"-")|tostring))])[0] // "-"' "$f" 2>/dev/null | head -1)
         NODE_LIST+="$tag"$'\t'"$typ"$'\t'"$srv"$'\n'
     done
     [[ -n "$NODE_LIST" ]]
@@ -2026,9 +2385,9 @@ node_by_index() { # <序号> -> stdout: tag
 del_node_menu() {
     print_nodes || return 1
     local n t
-    read -r -p "  要删除的编号 (回车取消): " n || { echo; return 0; }
+    read -r -p "  要删除的编号 (回车取消): " n || { echo; return 1; }
     n="${n// /}"
-    [[ -z "$n" ]] && return 0
+    [[ -z "$n" ]] && return 1
     t=$(node_by_index "$n") || { print_err "没有编号 $n"; return 1; }
     del_node "$t"
 }
@@ -2036,11 +2395,12 @@ del_node_menu() {
 # 删了只能重新订阅拉回来, 所以默认 no。
 del_all_nodes() {
     local n; n=$(node_file_count)
-    (( n == 0 )) && { print_warn "没有可删除的节点"; return 0; }
+    (( n == 0 )) && { print_warn "没有可删除的节点"; return 1; }
     print_warn "即将删除全部 $n 个节点 (含订阅记录), 不可撤销"
     local w
-    read -r -p "  确认删除全部? 输入 yes, 其它任何输入=取消: " w
-    [[ "$w" == "yes" ]] || { print_msg "已取消"; return 0; }
+    read -r -p "  确认删除全部? 输入 yes, 其它任何输入=取消: " w || w=""
+    [[ "$w" == "yes" ]] || { print_msg "已取消"; return 1; }
+    require_last_good "全部删除节点" || return 1
     rm -f "$CLIENT_NODE_DIR"/node-* 2>/dev/null
     printf '{"subs":[]}' > "$SUBS_FILE" 2>/dev/null || true
     regen_selector
@@ -2049,19 +2409,68 @@ del_all_nodes() {
 
 del_node() {
     local tag="$1"
+    [[ -n "$tag" ]] || { print_err "用法: client.sh del <tag>"; return 2; }
     [[ -f "$CLIENT_NODE_DIR/node-$tag.json" ]] || { print_err "无此节点: $tag"; return 1; }
+    require_last_good "删除节点" || return 1
     rm -f "$CLIENT_NODE_DIR"/node-"$tag".{json,txt,meta,meta.json}
-    regen_selector
+    [[ ! -e "$CLIENT_NODE_DIR/node-$tag.json" ]] || { print_err "删除节点文件失败: $tag"; return 1; }
+    regen_selector || return 1
     print_ok "已删除 $tag, 现 $(node_count) 个可用节点"
 }
 
 # ---------- 服务控制 ----------
+verify_service_alive() { # [$1=期望 PID] 验 systemd active + 进程 + mixed 端口监听
+    local expect_pid="${1:-}"
+    load_effective
+    local i active_ok pid_ok port_ok rc mainpid
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        active_ok=1; pid_ok=0; port_ok=0
+        if have_systemd && unit_installed; then
+            systemctl is-active --quiet "$SB_UNIT_NAME" 2>/dev/null || active_ok=0
+            mainpid=$(systemctl show -p MainPID --value "$SB_UNIT_NAME" 2>/dev/null)
+            if [[ "$mainpid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$mainpid" 2>/dev/null; then
+                pid_ok=1
+            fi
+        fi
+        [[ -n "$(find_sb_pid || true)" ]] && pid_ok=1
+        if [[ "$expect_pid" =~ ^[0-9]+$ ]] && kill -0 "$expect_pid" 2>/dev/null; then
+            pid_ok=1
+        fi
+        rc=0; port_state "$EF_MIXED_PORT" || rc=$?
+        case "$rc" in
+            1) port_ok=1 ;;                       # 本客户端在监听
+            3) port_ok=$pid_ok ;;                 # 无 ss 无法判断端口, 以进程为准
+            2) [[ -n "$expect_pid" ]] && port_ok=1 ;; # 无 systemd 直启: 子进程监听
+            *) port_ok=0 ;;                       # 0=空闲没人听, 2=被别人占
+        esac
+        if (( active_ok && pid_ok && port_ok )); then
+            return 0
+        fi
+        sleep 0.5
+    done
+    print_err "服务验活失败: systemd active=$active_ok 进程=$pid_ok mixed 端口 $EF_MIXED_PORT 状态=$(port_desc "$EF_MIXED_PORT")"
+    return 1
+}
+
 do_start(){
+    [[ -x "$CLIENT_BIN" ]] || { print_err "内核不存在: $CLIENT_BIN (请先 install)"; return 1; }
     if ! have_systemd; then
+        # 已在跑就先停掉再起, 保证新配置真正加载 (与 systemd 分支一致)
+        local old; old="$(find_sb_pid || true)"
+        if [[ -n "$old" ]]; then
+            kill "$old" 2>/dev/null || true
+            sleep 1
+        fi
         nohup "$CLIENT_BIN" run -D "$CLIENT_CONF" -C "$CLIENT_CONF" >/dev/null 2>&1 &
-        sleep 1; return 0
+        local pid=$!
+        if verify_service_alive "$pid"; then
+            return 0
+        fi
+        kill "$pid" 2>/dev/null || true
+        print_err "服务启动后未验活 (进程/端口), 已终止本次启动"
+        return 1
     fi
-    unit_installed || do_service_install
+    unit_installed || do_service_install || return 1
     # 常驻 unit 与临时 unit 不能同时占用端口
     if [[ "$SB_UNIT_NAME" != "$SB_UNIT_ADHOC" ]]; then
         systemctl stop "$SB_UNIT_ADHOC" 2>/dev/null || true
@@ -2069,14 +2478,22 @@ do_start(){
     # 服务已在跑时, `systemctl start` 是空操作(返回 0 但什么都不做), 调用方
     # 会以为"新配置已生效"。实测: 导入 12 个新节点后显示"已生效 (已启动服务)",
     # 实际运行实例仍在用旧端口拨不出去。已在跑就 restart, 让新配置真正加载。
-    if systemctl is-active --quiet "$SB_UNIT_NAME" 2>/dev/null; then
-        systemctl restart "$SB_UNIT_NAME" && return 0
+    local action=start
+    systemctl is-active --quiet "$SB_UNIT_NAME" 2>/dev/null && action=restart
+    if ! systemctl "$action" "$SB_UNIT_NAME" 2>/dev/null; then
+        print_err "systemd $action 失败, 诊断信息:"
+        systemctl is-active "$SB_UNIT_NAME" >&2 || true
+        journalctl -u "$SB_UNIT_NAME" -n 8 --no-pager 2>&1 | sed 's/^/  /' >&2
+        return 1
     fi
-    systemctl start "$SB_UNIT_NAME" && return 0
-    print_err "systemd 启动失败, 诊断信息:"
-    systemctl is-active "$SB_UNIT_NAME" >&2 || true
-    journalctl -u "$SB_UNIT_NAME" -n 8 --no-pager 2>&1 | sed 's/^/  /' >&2
-    return 1
+    # systemctl 返回 0 不等于服务真活着: 必须验 active + 进程 + 端口。
+    if ! verify_service_alive; then
+        print_err "systemd $action 后服务未验活, 诊断信息:"
+        systemctl is-active "$SB_UNIT_NAME" >&2 || true
+        journalctl -u "$SB_UNIT_NAME" -n 8 --no-pager 2>&1 | sed 's/^/  /' >&2
+        return 1
+    fi
+    return 0
 }
 do_stop(){
     if have_systemd; then
@@ -2090,29 +2507,30 @@ do_stop(){
     return 0
 }
 do_restart(){ do_stop; sleep 1; do_start; }
-  do_reload(){
-      # 必须 restart。unit 里是 ExecReload=/bin/kill -HUP $MAINPID, 但 sing-box
-      # **不支持 SIGHUP 热重载** —— 没有 reload 子命令, 收到 SIGHUP 也不重读配置。
-      # 而 kill 返回 0, 所以 `systemctl reload` 永远"成功", PID 也不变, 旧代码
-      # 一路返回 0 并打印"软重载, 零断流", 而新配置根本没生效。
-      #
-      # 实测: 配置文件里 anytls 端口已是 25959, 运行实例仍在拨 20478;
-      # systemctl reload 返回 0, 行为毫无变化。导入新节点后旧节点继续被使用,
-      # 面板却一路 [OK] —— 又是静默假成功。
-      local p; p="$(find_sb_pid || true)"
-      [[ -n "$p" ]] || { print_err "sing-box 未运行, 无需重载 (请先启动)"; return 1; }
-      if have_systemd && unit_installed && systemctl is-active --quiet "$SB_UNIT_NAME" 2>/dev/null; then
-          systemctl restart "$SB_UNIT_NAME" 2>/dev/null || return 1
-      else
-          kill "$p" 2>/dev/null || return 1
-          sleep 1
-          "$CLIENT_BIN" run -D "$CLIENT_CONF" -C "$CLIENT_CONF" >/dev/null 2>&1 &
-      fi
-      sleep 1
-      p="$(find_sb_pid || true)"
-      [[ -n "$p" ]] || { print_err "重载后进程未起来"; return 1; }
-      return 0
-  }
+do_reload(){
+    # 必须 restart。unit 里是 ExecReload=/bin/kill -HUP $MAINPID, 但 sing-box
+    # **不支持 SIGHUP 热重载** —— 没有 reload 子命令, 收到 SIGHUP 也不重读配置。
+    # 而 kill 返回 0, 所以 `systemctl reload` 永远"成功", PID 也不变, 旧代码
+    # 一路返回 0 并打印"软重载, 零断流", 而新配置根本没生效。
+    #
+    # 实测: 配置文件里 anytls 端口已是 25959, 运行实例仍在拨 20478;
+    # systemctl reload 返回 0, 行为毫无变化。导入新节点后旧节点继续被使用,
+    # 面板却一路 [OK] —— 又是静默假成功。
+    local p; p="$(find_sb_pid || true)"
+    [[ -n "$p" ]] || { print_err "sing-box 未运行, 无需重载 (请先启动)"; return 1; }
+    if have_systemd && unit_installed && systemctl is-active --quiet "$SB_UNIT_NAME" 2>/dev/null; then
+        systemctl restart "$SB_UNIT_NAME" 2>/dev/null \
+            || { print_err "重载 (restart) 失败"; return 1; }
+        verify_service_alive || { print_err "重载后服务未验活"; return 1; }
+    else
+        kill "$p" 2>/dev/null || return 1
+        sleep 1
+        "$CLIENT_BIN" run -D "$CLIENT_CONF" -C "$CLIENT_CONF" >/dev/null 2>&1 &
+        local npid=$!
+        verify_service_alive "$npid" || { print_err "重载后服务未验活"; return 1; }
+    fi
+    return 0
+}
 
 do_status(){ # 详细状态
     collect_status
@@ -2141,7 +2559,157 @@ do_status(){ # 详细状态
     functional_probe
     echo
     ui_kv_ascii "systemd" "$(systemctl is-enabled "$SB_UNIT_NAME" 2>/dev/null || echo '未安装') / $(systemctl is-active "${ST_UNIT:-$SB_UNIT_NAME}" 2>/dev/null || echo inactive)"
+    # 服务未运行必须非零退出, 否则脚本/监控永远以为一切正常。
+    [[ "$ST_SERVICE" == "运行中" ]]
 }
+
+do_status_json() { # stdout 只输出 JSON: 服务/版本/节点数; 未运行退出 1
+    collect_status
+    local n ver kver running=false pid_json=null
+    n=$(node_count); [[ "$n" =~ ^[0-9]+$ ]] || n=0
+    ver=$(client_version); kver=$(kernel_version)
+    [[ "$ST_SERVICE" == "运行中" ]] && running=true
+    [[ "${ST_PID:-}" =~ ^[0-9]+$ ]] && pid_json="$ST_PID"
+    if command -v jq >/dev/null 2>&1; then
+        jq -n --arg service "$ST_SERVICE" --argjson running "$running" \
+              --arg version "$ver" --arg kernel_version "$kver" \
+              --argjson nodes "$n" --argjson node_count "$n" \
+              --argjson pid "$pid_json" --arg config "$ST_CONF" \
+              --arg unit "${ST_UNIT:-}" \
+            '{service:$service, running:$running, version:$version,
+              kernel_version:$kernel_version, nodes:$nodes,
+              node_count:$node_count, pid:$pid, config:$config, unit:$unit}'
+    else
+        SB_ST_SERVICE="$ST_SERVICE" SB_ST_RUNNING="$running" \
+        SB_ST_VERSION="$ver" SB_ST_KVER="$kver" SB_ST_NODES="$n" \
+        SB_ST_PID="$pid_json" SB_ST_CONF="$ST_CONF" SB_ST_UNIT="${ST_UNIT:-}" \
+        python3 -c 'import json,os; print(json.dumps({
+            "service": os.environ["SB_ST_SERVICE"],
+            "running": os.environ["SB_ST_RUNNING"] == "true",
+            "version": os.environ["SB_ST_VERSION"],
+            "kernel_version": os.environ["SB_ST_KVER"],
+            "nodes": int(os.environ["SB_ST_NODES"]),
+            "node_count": int(os.environ["SB_ST_NODES"]),
+            "pid": None if os.environ["SB_ST_PID"] == "null" else int(os.environ["SB_ST_PID"]),
+            "config": os.environ["SB_ST_CONF"],
+            "unit": os.environ["SB_ST_UNIT"]}, ensure_ascii=False))'
+    fi
+    [[ "$running" == "true" ]]
+}
+# ---------- Clash API: switch / test ----------
+_clash_api_setup() { # 设置 CLASH_API_BASE / CLASH_AUTH 数组; 无 curl 返回 1
+    load_effective
+    CLASH_API_BASE="http://127.0.0.1:$EF_CLASH_PORT"
+    local sec="${EF_SECRET:-}"
+    [[ -n "$sec" ]] || { [[ -s "$CLASH_SECRET_FILE" ]] && sec=$(cat "$CLASH_SECRET_FILE"); }
+    CLASH_AUTH=()
+    [[ -n "$sec" ]] && CLASH_AUTH=(-H "Authorization: Bearer $sec")
+    command -v curl >/dev/null 2>&1 || {
+        print_err "Clash API 不可用: 本机没有 curl, 无法调用 $CLASH_API_BASE"
+        return 1
+    }
+    return 0
+}
+_url_encode() { # $1=tag -> URL 路径段编码
+    if command -v jq >/dev/null 2>&1; then
+        jq -rn --arg s "$1" '$s|@uri'
+    else
+        python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
+    fi
+}
+
+do_switch() { # switch <tag>: Clash API PUT /proxies/PROXY {"name": tag}
+    if (( $# != 1 )) || [[ -z "${1:-}" ]]; then
+        print_err "用法: client.sh switch <tag>"
+        return 2
+    fi
+    local tag="$1"
+    _clash_api_setup || return 1
+    local body tmp code
+    if command -v jq >/dev/null 2>&1; then
+        body=$(jq -cn --arg name "$tag" '{name:$name}')
+    else
+        body=$(python3 -c 'import json,sys; print(json.dumps({"name":sys.argv[1]}))' "$tag")
+    fi
+    tmp=$(mktemp) || return 1
+    code=$(curl -sS --noproxy '*' -m 5 -X PUT \
+               -H "Content-Type: application/json" \
+               ${CLASH_AUTH[@]+"${CLASH_AUTH[@]}"} \
+               -d "$body" -o "$tmp" -w '%{http_code}' \
+               "$CLASH_API_BASE/proxies/PROXY" 2>/dev/null) || code="000"
+    case "$code" in
+        200|204)
+            rm -f "$tmp"
+            print_ok "PROXY 已切换到 $tag"
+            return 0 ;;
+        000)
+            rm -f "$tmp"
+            print_err "Clash API 不可用: 连不上 $CLASH_API_BASE (服务未运行或 Clash API 未启用), 未切换"
+            return 1 ;;
+        401|403)
+            rm -f "$tmp"
+            print_err "Clash API 鉴权失败 (HTTP $code): secret 不对, 未切换"
+            return 1 ;;
+        404)
+            rm -f "$tmp"
+            print_err "切换失败 (HTTP 404): $tag 不在 PROXY selector 可选范围内 (可选的是分组/AUTO, 平铺时才是节点名)"
+            return 1 ;;
+        *)
+            print_err "切换失败 (HTTP $code): $(head -c 200 "$tmp" 2>/dev/null)"
+            rm -f "$tmp"
+            return 1 ;;
+    esac
+}
+
+do_test_delay() { # test [tag]: Clash delay API GET /proxies/<tag>/delay
+    if (( $# > 1 )); then
+        print_err "用法: client.sh test [tag]"
+        return 2
+    fi
+    local tag="${1:-PROXY}"
+    _clash_api_setup || return 1
+    local enc tmp code delay
+    enc=$(_url_encode "$tag")
+    tmp=$(mktemp) || return 1
+    code=$(curl -sS --noproxy '*' -m 10 \
+               ${CLASH_AUTH[@]+"${CLASH_AUTH[@]}"} \
+               -o "$tmp" -w '%{http_code}' \
+               "$CLASH_API_BASE/proxies/$enc/delay?timeout=5000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204" \
+               2>/dev/null) || code="000"
+    case "$code" in
+        200)
+            if command -v jq >/dev/null 2>&1; then
+                delay=$(jq -r '.delay // empty' "$tmp" 2>/dev/null)
+            else
+                delay=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("delay",""))' "$tmp" 2>/dev/null)
+            fi
+            rm -f "$tmp"
+            if [[ "$delay" =~ ^[0-9]+$ ]]; then
+                print_ok "$tag 延迟: ${delay} ms"
+                printf '%s %s\n' "$tag" "$delay"
+                return 0
+            fi
+            print_err "测速失败: Clash API 返回 200 但没有 delay 字段"
+            return 1 ;;
+        000)
+            rm -f "$tmp"
+            print_err "Clash API 不可用: 连不上 $CLASH_API_BASE (服务未运行或 Clash API 未启用), 无法测速"
+            return 1 ;;
+        401|403)
+            rm -f "$tmp"
+            print_err "Clash API 鉴权失败 (HTTP $code): secret 不对, 无法测速"
+            return 1 ;;
+        404)
+            rm -f "$tmp"
+            print_err "测速失败 (HTTP 404): 没有名为 $tag 的代理/分组"
+            return 1 ;;
+        *)
+            print_err "测速失败 (HTTP $code): $(head -c 200 "$tmp" 2>/dev/null)"
+            rm -f "$tmp"
+            return 1 ;;
+    esac
+}
+
 port_state_mark(){ # 端口 -> 简短标记
     local rc=0; port_state "$1" || rc=$?
     case "$rc" in
@@ -2512,7 +3080,11 @@ show_panel() {
         # 会造出"配置文件里已有分组、运行实例里还是旧的"这种状态 ——
         # 用户看界面没组, 打开配置文件却有。列出节点不该有副作用。
         8) print_nodes ;;
-        9) update_node && apply_change "节点更新" ;;
+        9) update_node; _urc=$?
+           if (( _urc == 0 || _urc == 5 )); then
+               apply_change "节点更新"
+               (( _urc == 5 )) && print_warn "部分分享来源更新失败, 其余已更新并生效"
+           fi ;;
         10) do_start && sleep 1 ;;
         11) do_stop ;;
         12) do_restart && sleep 1 ;;
@@ -2534,23 +3106,91 @@ if [[ $# -eq 0 ]]; then
     while true; do show_panel; done
 fi
 
-case "${1:-}" in
-    install) do_install ;;
-    uninstall) do_uninstall ;;
-    init) do_init ;;
-    add) shift; add_node "$@" ;;
-    list) regen_selector; for f in "$CLIENT_NODE_DIR"/node-*.json; do [[ -f "$f" ]] && echo "$(basename "$f" .json | sed 's/^node-//')"; done ;;
-    del) shift; del_node "$@" ;;
-    update) shift; update_node ;;
-    check) client_check_cli ;;
-    start) do_start ;;
-    stop) do_stop ;;
-    restart) do_restart ;;
-    reload) do_reload ;;
-    status) do_status ;;
-    service) do_service_install ;;
-    settings) settings_menu ;;
-    install-ui) download_ui ;;
-    info) do_info ;;
-    *) echo "用法: client.sh {install|init|add <url>|list|del <tag>|update|start|stop|restart|reload|status|check|service|install-ui|info}"; exit 1 ;;
+# CLI 分发: 退出码必须真实 —— 0 成功 / 1 失败(或服务未运行) /
+# 2 用法错误或未知命令 / 5 部分失败。add/del/update 与菜单一致,
+# 成功后 apply_change 生效, 不是只写文件就报成功。
+_cmd="$1"; shift
+case "$_cmd" in
+    --help|-h|help)
+        (( $# == 0 )) || { usage >&2; exit 2; }
+        usage; exit 0 ;;
+    --version|-V|version)
+        (( $# == 0 )) || { usage >&2; exit 2; }
+        printf 'sb-client %s\n' "$(client_version)"
+        printf '%s\n' "$(kernel_version)"
+        exit 0 ;;
+    --json)
+        if [[ $# -eq 1 && "$1" == "status" ]]; then
+            do_status_json; exit $?
+        fi
+        print_err "用法: client.sh --json status"
+        usage >&2; exit 2 ;;
+    status)
+        if (( $# == 0 )); then
+            do_status; exit $?
+        elif [[ $# -eq 1 && "$1" == "--json" ]]; then
+            do_status_json; exit $?
+        fi
+        print_err "用法: client.sh status [--json]"
+        usage >&2; exit 2 ;;
+    add)
+        if (( $# != 1 )); then
+            print_err "用法: client.sh add <share-url|节点 URI|本地配置文件> (只接受一个参数, 多余参数: $*)"
+            usage >&2; exit 2
+        fi
+        add_node "$1"; _rc=$?
+        (( _rc == 0 )) || exit "$_rc"
+        apply_change "节点导入"; exit $? ;;
+    del)
+        if (( $# != 1 )); then
+            print_err "用法: client.sh del <tag> (只接受一个参数)"
+            usage >&2; exit 2
+        fi
+        del_node "$1"; _rc=$?
+        (( _rc == 0 )) || exit "$_rc"
+        apply_change "节点已删除"; exit $? ;;
+    update)
+        (( $# == 0 )) || { print_err "用法: client.sh update (无参数)"; usage >&2; exit 2; }
+        update_node; _rc=$?
+        if (( _rc == 0 || _rc == 5 )); then
+            # 部分失败 (5) 时已更新的那部分也要生效, 但退出码仍报 5
+            apply_change "节点更新" || exit 1
+            exit "$_rc"
+        fi
+        exit "$_rc" ;;
+    switch)
+        do_switch "$@"; exit $? ;;
+    test)
+        do_test_delay "$@"; exit $? ;;
+    uninstall)
+        do_uninstall "$@"; exit $? ;;
+    list)
+        (( $# == 0 )) || { print_err "用法: client.sh list (无参数)"; usage >&2; exit 2; }
+        for f in "$CLIENT_NODE_DIR"/node-*.json; do
+            [[ -f "$f" ]] && basename "$f" .json | sed 's/^node-//'
+        done
+        exit 0 ;;
+    install|init|check|start|stop|restart|reload|service|settings|install-ui|info)
+        if (( $# != 0 )); then
+            print_err "用法: client.sh $_cmd (无参数, 多余参数: $*)"
+            usage >&2; exit 2
+        fi
+        case "$_cmd" in
+            install) do_install ;;
+            init) do_init ;;
+            check) client_check_cli ;;
+            start) do_start ;;
+            stop) do_stop ;;
+            restart) do_restart ;;
+            reload) do_reload ;;
+            service) do_service_install ;;
+            settings) settings_menu ;;
+            install-ui) download_ui ;;
+            info) do_info ;;
+        esac
+        exit $? ;;
+    *)
+        print_err "未知命令: $_cmd"
+        usage >&2
+        exit 2 ;;
 esac
