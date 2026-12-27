@@ -1,0 +1,1513 @@
+#!/usr/bin/env python3
+"""sbcli — sing-box 服务端正式非交互 CLI（Python 3 标准库）。
+
+用法示例（全局选项必须在子命令之前）:
+    sbcli.py --json status
+    sbcli.py --json node add reality --port 443 --server 1.2.3.4 --domain www.microsoft.com
+    sbcli.py --json --yes batch add --recommended --port-start 20000 --server 1.2.3.4
+    sbcli.py node del reality01 --yes
+
+退出码: 0 成功 / 1 运行失败 / 2 用法错误 / 3 校验或冲突 /
+        4 不存在 / 5 批量部分成功。
+--json 时 stdout 只输出 {"ok","code","data","error"}，日志一律走 stderr。
+
+环境变量:
+    SB_ROOT       默认 /root/catmi/sing-box
+    SB_CONFIG_DIR 默认 $SB_ROOT/config
+    SB_OUT_DIR    默认 $SB_ROOT/out
+    SB_BACKUP_DIR 默认 $SB_ROOT/backup
+    SB_BIN        默认 $SB_ROOT/sing-box
+    SB_SERVICE    默认 sing-box
+    SB_SYSTEMD_UNIT_DIR  默认 /etc/systemd/system（uninstall 删 unit 用）
+    SB_GITHUB_API_BASE   默认 https://api.github.com（kernel 下载用）
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid as uuid_mod
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_CONFLICT, EXIT_NOT_FOUND, EXIT_PARTIAL = 0, 1, 2, 3, 4, 5
+
+# 协议元数据: exposure=暴露面(public 直连公开端口/cdn 可走 CDN/udp 需 UDP/compat 兼容型)
+# risk=low|medium|high（封锁/兼容风险粗分）, recommended=批量默认推荐集
+PROTOCOLS = {
+    "reality":     {"exposure": "public", "risk": "low",    "recommended": True,  "tls": "reality",
+                    "desc": "VLESS + REALITY，借真实站点握手，无需自有证书"},
+    "vless":       {"exposure": "cdn",    "risk": "medium", "recommended": False, "tls": "tls",
+                    "desc": "VLESS + TLS，可配 ws/grpc/http/httpupgrade 传输走 CDN"},
+    "vmess":       {"exposure": "cdn",    "risk": "high",   "recommended": False, "tls": "tls",
+                    "desc": "VMess + TLS，兼容老客户端，特征较明显"},
+    "trojan":      {"exposure": "cdn",    "risk": "medium", "recommended": False, "tls": "tls",
+                    "desc": "Trojan + TLS，可配传输走 CDN"},
+    "shadowsocks": {"exposure": "compat", "risk": "low",    "recommended": True,  "tls": "none",
+                    "desc": "Shadowsocks 2022，兼容面最广，无 TLS"},
+    "tuic":        {"exposure": "udp",    "risk": "medium", "recommended": False, "tls": "tls",
+                    "desc": "TUIC v5，QUIC/UDP，需放行 UDP"},
+    "hysteria2":   {"exposure": "udp",    "risk": "low",    "recommended": True,  "tls": "tls",
+                    "desc": "Hysteria2，QUIC/UDP，弱网表现好，支持 masquerade/obfs"},
+    "anytls":      {"exposure": "public", "risk": "low",    "recommended": True,  "tls": "tls",
+                    "desc": "AnyTLS，TLS 伪装好，TCP 直连"},
+    "naive":       {"exposure": "compat", "risk": "medium", "recommended": False, "tls": "tls",
+                    "desc": "NaiveProxy，客户端需 Cronet(libcronet.so) 构建"},
+    "shadowtls":   {"exposure": "public", "risk": "medium", "recommended": False, "tls": "shadowtls",
+                    "desc": "ShadowTLS v3 + 内层 Shadowsocks 2022 双 inbound"},
+    "snell":       {"exposure": "compat", "risk": "medium", "recommended": False, "tls": "none",
+                    "desc": "Snell 原生 inbound，服务端 v5(客户端 v4)/v6"},
+}
+RECOMMENDED = ["reality", "hysteria2", "anytls", "shadowsocks"]  # 批量默认推荐集（顺序即生成顺序）
+TRANSPORT_PROTOS = {"reality", "vless", "vmess", "trojan"}
+TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+class CliError(Exception):
+    def __init__(self, code, message, data=None):
+        super().__init__(message)
+        self.code, self.message, self.data = code, message, data
+
+
+@dataclass
+class Result:
+    code: int = EXIT_OK
+    data: object = None
+    text: str = ""
+
+
+@dataclass
+class Env:
+    root: Path
+    config_dir: Path
+    out_dir: Path
+    backup_dir: Path
+    bin: Path
+    service: str
+    unit_dir: Path = field(default_factory=lambda: Path("/etc/systemd/system"))
+
+    @classmethod
+    def from_os(cls):
+        root = Path(os.environ.get("SB_ROOT") or "/root/catmi/sing-box")
+        return cls(
+            root=root,
+            config_dir=Path(os.environ.get("SB_CONFIG_DIR") or root / "config"),
+            out_dir=Path(os.environ.get("SB_OUT_DIR") or root / "out"),
+            backup_dir=Path(os.environ.get("SB_BACKUP_DIR") or root / "backup"),
+            bin=Path(os.environ.get("SB_BIN") or root / "sing-box"),
+            service=os.environ.get("SB_SERVICE") or "sing-box",
+            unit_dir=Path(os.environ.get("SB_SYSTEMD_UNIT_DIR") or "/etc/systemd/system"),
+        )
+
+    def ensure_dirs(self):
+        for d in (self.root, self.config_dir, self.out_dir, self.backup_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+
+def log(*args):
+    print(*args, file=sys.stderr, flush=True)
+
+
+def now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def run(cmd, timeout=60, env=None):
+    try:
+        return subprocess.run([str(c) for c in cmd], capture_output=True, text=True,
+                              timeout=timeout, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 127, "", str(e))
+
+
+def write_json(path: Path, obj, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------- service
+def service_state(env: Env):
+    """返回 (state, detail)。state: active|inactive|failed|...|unavailable(无 systemd)。"""
+    exe = shutil.which("systemctl")
+    if not exe:
+        return "unavailable", "systemctl 不存在（无 systemd）"
+    p = run([exe, "is-active", env.service], timeout=15)
+    state = (p.stdout or "").strip().splitlines()[0] if (p.stdout or "").strip() else ""
+    err = (p.stderr or "").strip()
+    if not state or "not been booted with systemd" in err or "Failed to connect" in err:
+        return "unavailable", err or "systemd 不可用"
+    return state, err
+
+
+def service_active(env: Env):
+    return service_state(env)[0] == "active"
+
+
+def systemctl(env: Env, action, timeout=60):
+    exe = shutil.which("systemctl")
+    if not exe:
+        raise CliError(EXIT_FAIL, "无 systemd（systemctl 不存在），无法执行 service 操作")
+    return run([exe, action, env.service], timeout=timeout)
+
+
+def wait_active(env: Env, want_active=True, tries=25):
+    for _ in range(tries):
+        active = service_active(env)
+        if active == want_active:
+            return True
+        time.sleep(0.2)
+    return service_active(env) == want_active
+
+
+def restart_and_verify(env: Env):
+    p = systemctl(env, "restart")
+    if p.returncode != 0 or not wait_active(env, True):
+        state, detail = service_state(env)
+        raise CliError(EXIT_FAIL,
+                       f"服务 {env.service} 重启后未 active（state={state}）"
+                       + (f": {detail or (p.stderr or '').strip()}" if (detail or p.stderr) else ""))
+
+
+# ---------------------------------------------------------------- config scan / check
+def scan_config(env: Env):
+    """扫描 config/*.json，返回 (nodes, endpoints, files)。nodes 每项含 file/inbound。"""
+    nodes, endpoints, files = [], [], []
+    if env.config_dir.is_dir():
+        for f in sorted(env.config_dir.glob("*.json")):
+            files.append(f)
+            try:
+                doc = read_json(f)
+            except Exception as e:  # 坏 JSON 不让 list 整体崩，标记出来
+                nodes.append({"tag": None, "type": None, "proto": None, "file": str(f),
+                              "error": f"JSON 解析失败: {e}"})
+                continue
+            for ib in doc.get("inbounds") or []:
+                if isinstance(ib, dict):
+                    nodes.append({"tag": ib.get("tag"), "type": ib.get("type"),
+                                  "proto": guess_proto(ib), "listen": ib.get("listen"),
+                                  "listen_port": ib.get("listen_port"),
+                                  "file": str(f), "inbound": ib})
+            for ep in doc.get("endpoints") or []:
+                if isinstance(ep, dict):
+                    endpoints.append({"tag": ep.get("tag"), "type": ep.get("type"),
+                                      "file": str(f), "endpoint": ep})
+    return nodes, endpoints, files
+
+
+def guess_proto(ib):
+    t = ib.get("type")
+    if t == "vless" and ((ib.get("tls") or {}).get("reality") or {}).get("enabled"):
+        return "reality"
+    return t
+
+
+def used_tags_ports(env: Env):
+    nodes, endpoints, _ = scan_config(env)
+    tags = {n["tag"] for n in nodes + endpoints if n.get("tag")}
+    ports = {n["listen_port"] for n in nodes if isinstance(n.get("listen_port"), int)}
+    return tags, ports
+
+
+def check_config(env: Env):
+    """bin 存在时跑 `SB_BIN check -C config`。返回 (ok, output, skipped)。"""
+    if not (env.bin.is_file() and os.access(env.bin, os.X_OK)):
+        log(f"警告: SB_BIN 不存在或不可执行（{env.bin}），跳过 sing-box check")
+        return True, "", True
+    env.config_dir.mkdir(parents=True, exist_ok=True)
+    if not any(env.config_dir.glob("*.json")):
+        # 全新安装尚无配置：空目录 check 会 EOF 失败，属无配置而非配置非法
+        log("警告: config 目录为空，跳过 sing-box check")
+        return True, "", True
+    p = run([env.bin, "check", "-C", env.config_dir], timeout=60)
+    out = ((p.stdout or "") + (p.stderr or "")).strip()
+    return p.returncode == 0, out, False
+
+
+# ---------------------------------------------------------------- transaction
+class Snapshot:
+    """快照 config 目录 + 若干额外文件（out/meta/证书），失败时全回滚。"""
+
+    def __init__(self, env: Env, extra_paths=()):
+        self.env = env
+        self.tmp = Path(tempfile.mkdtemp(prefix="sbcli-snap-"))
+        self.config_existed = env.config_dir.is_dir()
+        if self.config_existed:
+            shutil.copytree(env.config_dir, self.tmp / "config")
+        self.extra = {}
+        for i, p in enumerate(extra_paths):
+            p = Path(p)
+            if p.is_file():
+                saved = self.tmp / f"extra-{i}"
+                shutil.copy2(p, saved)
+                self.extra[p] = saved
+            else:
+                self.extra[p] = None
+
+    def restore(self):
+        env = self.env
+        if env.config_dir.is_dir():
+            shutil.rmtree(env.config_dir)
+        if self.config_existed:
+            shutil.copytree(self.tmp / "config", env.config_dir)
+        else:
+            env.config_dir.mkdir(parents=True, exist_ok=True)
+        for p, saved in self.extra.items():
+            if saved is None:
+                p.unlink(missing_ok=True)
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(saved, p)
+
+    def discard(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def transact(env: Env, write_fn, extra_paths=(), no_restart=False):
+    """快照 → write_fn() → check → 服务原本 active 则 restart 验活 → 失败全回滚。"""
+    env.ensure_dirs()
+    snap = Snapshot(env, extra_paths)
+    was_active = service_active(env)
+    try:
+        result = write_fn()
+        ok, out, _skipped = check_config(env)
+        if not ok:
+            raise CliError(EXIT_FAIL, f"sing-box check 失败，已回滚: {out[-2000:]}")
+        restarted = False
+        if was_active and not no_restart:
+            restart_and_verify(env)
+            restarted = True
+        elif was_active and no_restart:
+            log("警告: --no-restart，服务未重启，新配置尚未生效")
+        snap.discard()
+        return result, {"was_active": was_active, "restarted": restarted}
+    except BaseException:
+        snap.restore()
+        snap.discard()
+        if was_active and not no_restart:
+            # 回滚后尽力把服务拉回旧配置
+            try:
+                systemctl(env, "restart")
+                wait_active(env, True, tries=10)
+            except Exception as e:
+                log(f"警告: 回滚后重启服务失败: {e}")
+        raise
+
+
+# ---------------------------------------------------------------- status / service
+def kernel_version(env: Env):
+    if env.bin.is_file() and os.access(env.bin, os.X_OK):
+        p = run([env.bin, "version"], timeout=15)
+        line = ((p.stdout or "") + (p.stderr or "")).strip().splitlines()
+        if line:
+            m = re.search(r"(\d+\.\d+\.\d+[^\s]*)", line[0])
+            return (m.group(1) if m else line[0]), line[0]
+    return None, None
+
+
+def status_data(env: Env):
+    state, detail = service_state(env)
+    nodes, endpoints, files = scan_config(env)
+    version, version_line = kernel_version(env)
+    return {
+        "root": str(env.root), "config_dir": str(env.config_dir),
+        "out_dir": str(env.out_dir), "backup_dir": str(env.backup_dir),
+        "bin": str(env.bin), "bin_exists": env.bin.is_file(),
+        "version": version, "version_line": version_line,
+        "libcronet": str(env.bin.parent / "libcronet.so"),
+        "libcronet_exists": (env.bin.parent / "libcronet.so").is_file(),
+        "service": env.service, "service_state": state, "service_detail": detail,
+        "systemd_available": state != "unavailable",
+        "node_count": len([n for n in nodes if n.get("tag")]),
+        "endpoint_count": len(endpoints), "config_files": len(files),
+    }
+
+
+def cmd_status(env, args):
+    data = status_data(env)
+    text = (f"service={data['service']} state={data['service_state']} "
+            f"version={data['version']} nodes={data['node_count']} "
+            f"endpoints={data['endpoint_count']} root={data['root']}")
+    if data["service_state"] != "active":
+        raise CliError(EXIT_FAIL, f"服务未运行（state={data['service_state']}）"
+                       + (f": {data['service_detail']}" if data["service_detail"] else ""), data)
+    return Result(EXIT_OK, data, text)
+
+
+def cmd_service(env, args):
+    action = args.action
+    if action == "status":
+        return cmd_status(env, args)
+    state, detail = service_state(env)
+    if state == "unavailable":
+        raise CliError(EXIT_FAIL, f"无 systemd，无法 {action} 服务: {detail}", status_data(env))
+    if action in ("start", "restart"):
+        env.ensure_dirs()
+    p = systemctl(env, action)
+    if action in ("start", "restart"):
+        if p.returncode != 0 or not wait_active(env, True):
+            raise CliError(EXIT_FAIL, f"service {action} 后未 active: {(p.stderr or '').strip()}",
+                           status_data(env))
+    elif action == "stop":
+        if p.returncode != 0 or not wait_active(env, False):
+            raise CliError(EXIT_FAIL, f"service stop 后仍 active: {(p.stderr or '').strip()}",
+                           status_data(env))
+    data = status_data(env)
+    return Result(EXIT_OK, data, f"service {action} ok, state={data['service_state']}")
+
+
+# ---------------------------------------------------------------- node list/show/del
+def public_node(n):
+    return {k: n.get(k) for k in ("tag", "type", "proto", "listen", "listen_port", "file", "error")
+            if n.get(k) is not None}
+
+
+def cmd_node_list(env, args):
+    nodes, endpoints, _ = scan_config(env)
+    data = {"nodes": [public_node(n) for n in nodes],
+            "endpoints": [{"tag": e["tag"], "type": e["type"], "file": e["file"]} for e in endpoints],
+            "count": len([n for n in nodes if n.get("tag")])}
+    lines = [f"{n.get('tag')}\t{n.get('proto') or n.get('type')}\t{n.get('listen')}:{n.get('listen_port')}\t{n.get('file')}"
+             for n in nodes] or ["(无节点)"]
+    return Result(EXIT_OK, data, "\n".join(lines))
+
+
+def find_node(env, tag):
+    nodes, _, _ = scan_config(env)
+    for n in nodes:
+        if n.get("tag") == tag:
+            return n
+    return None
+
+
+def cmd_node_show(env, args):
+    n = find_node(env, args.tag)
+    if not n:
+        raise CliError(EXIT_NOT_FOUND, f"节点不存在: {args.tag}")
+    meta_path = env.out_dir / f"sb_meta-{args.tag}.json"
+    client_path = env.out_dir / f"sb_client-{args.tag}.json"
+    meta = None
+    if meta_path.is_file():
+        try:
+            meta = read_json(meta_path)
+        except Exception:
+            meta = None
+    data = {**public_node(n), "inbound": n.get("inbound"), "meta": meta,
+            "client_file": str(client_path) if client_path.is_file() else None,
+            "meta_file": str(meta_path) if meta_path.is_file() else None}
+    return Result(EXIT_OK, data, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def cmd_node_del(env, args):
+    if not (getattr(args, "yes", False)):
+        raise CliError(EXIT_USAGE, "node del 是破坏性操作，必须加 --yes（全局或子命令后）")
+    n = find_node(env, args.tag)
+    if not n:
+        raise CliError(EXIT_NOT_FOUND, f"节点不存在: {args.tag}")
+    cfg_file = Path(n["file"])
+    client = env.out_dir / f"sb_client-{args.tag}.json"
+    meta = env.out_dir / f"sb_meta-{args.tag}.json"
+
+    def do_delete():
+        # 同文件可能含内层 inbound（如 shadowtls），整文件即该节点，整体删除
+        cfg_file.unlink(missing_ok=True)
+        client.unlink(missing_ok=True)
+        meta.unlink(missing_ok=True)
+        return {"deleted": args.tag, "config_file": str(cfg_file)}
+
+    data, svc = transact(env, do_delete, extra_paths=[client, meta],
+                         no_restart=getattr(args, "no_restart", False))
+    data.update(svc)
+    return Result(EXIT_OK, data, f"已删除节点 {args.tag}（{cfg_file}）")
+
+
+# ---------------------------------------------------------------- node add
+def gen_password(nbytes=18):
+    return secrets.token_urlsafe(nbytes)
+
+
+def ss_password(method, supplied):
+    if supplied:
+        return supplied
+    m = re.search(r"aes-(128|256)-gcm|chacha20", method or "")
+    size = 32 if (m and m.group(1) == "256") or "chacha20" in (method or "") else 16
+    if (method or "").startswith("2022-"):
+        return base64.b64encode(secrets.token_bytes(size)).decode()
+    return gen_password()
+
+
+def pick_port(used, planned=()):
+    taken = set(used) | set(planned)
+    for _ in range(1000):
+        port = 20000 + secrets.randbelow(40000)
+        if port not in taken:
+            return port
+    raise CliError(EXIT_FAIL, "无法分配空闲端口")
+
+
+def cert_fingerprint(cert_path):
+    exe = shutil.which("openssl")
+    if not exe or not Path(cert_path).is_file():
+        return None
+    p = run([exe, "x509", "-in", cert_path, "-noout", "-fingerprint", "-sha256"], timeout=15)
+    m = re.search(r"=([0-9A-Fa-f:]+)", p.stdout or "")
+    return m.group(1).upper() if m else None
+
+
+def gen_self_signed(env, tag, sni):
+    """openssl 生成 EC 自签证书到 SB_ROOT/certs/<tag>.crt/.key。"""
+    exe = shutil.which("openssl")
+    if not exe:
+        raise CliError(EXIT_FAIL, "未找到 openssl，无法生成自签证书（请提供 --cert/--key）")
+    cert_dir = env.root / "certs"
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    crt, key = cert_dir / f"{tag}.crt", cert_dir / f"{tag}.key"
+    base = [exe, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            # 90 天：Naive 的 cronet 拒绝长有效期证书（cert validity too long，365 天亦拒）
+            "-nodes", "-days", "90", "-subj", f"/CN={sni}",
+            "-keyout", str(key), "-out", str(crt)]
+    p = run(base + ["-addext", f"subjectAltName=DNS:{sni}"], timeout=60)
+    if p.returncode != 0:  # 老 openssl 无 -addext
+        p = run(base, timeout=60)
+    if p.returncode != 0 or not crt.is_file() or not key.is_file():
+        raise CliError(EXIT_FAIL, f"自签证书生成失败: {(p.stderr or '').strip()[-500:]}")
+    os.chmod(key, 0o600)
+    return crt, key
+
+
+def transport_obj(args, sni):
+    t = getattr(args, "transport", None) or "tcp"
+    if t == "tcp":
+        return None
+    path = getattr(args, "path", None) or "/"
+    if t == "ws":
+        return {"type": "ws", "path": path, "headers": {"Host": sni}}
+    if t == "httpupgrade":
+        return {"type": "httpupgrade", "path": path, "host": sni}
+    if t == "http":
+        return {"type": "http", "path": [path], "host": [sni]}
+    if t == "grpc":
+        return {"type": "grpc", "service_name": getattr(args, "service_name", None) or "grpc"}
+    raise CliError(EXIT_USAGE, f"不支持的 transport: {t}")
+
+
+def reality_keypair(env):
+    if not (env.bin.is_file() and os.access(env.bin, os.X_OK)):
+        raise CliError(EXIT_FAIL, f"reality 需要 SB_BIN 生成密钥对，但 {env.bin} 不存在/不可执行")
+    p = run([env.bin, "generate", "reality-keypair"], timeout=30)
+    out = (p.stdout or "") + (p.stderr or "")
+    priv = re.search(r"PrivateKey:\s*(\S+)", out)
+    pub = re.search(r"PublicKey:\s*(\S+)", out)
+    if p.returncode != 0 or not priv or not pub:
+        raise CliError(EXIT_FAIL, f"SB_BIN generate reality-keypair 失败: {out.strip()[-500:]}")
+    return priv.group(1), pub.group(1)
+
+
+def build_node(env, proto, args):
+    """校验并构造 (inbounds, outbound(s), meta, files)。不写盘（证书在事务内生成）。"""
+    if proto not in PROTOCOLS:
+        raise CliError(EXIT_USAGE, f"未知协议: {proto}（可选: {', '.join(PROTOCOLS)}）")
+    meta_info = PROTOCOLS[proto]
+    tag = getattr(args, "tag", None) or f"{proto}01"
+    if not TAG_RE.match(tag):
+        raise CliError(EXIT_USAGE, f"非法 tag: {tag}（仅字母数字 ._-）")
+    transport = getattr(args, "transport", None) or "tcp"
+    if transport != "tcp" and proto not in TRANSPORT_PROTOS:
+        raise CliError(EXIT_USAGE, f"协议 {proto} 不支持 transport={transport}")
+    flow = getattr(args, "flow", None)
+    if proto == "reality" and not flow and transport == "tcp":
+        flow = "xtls-rprx-vision"
+    if flow and transport != "tcp":
+        raise CliError(EXIT_USAGE, "flow（如 xtls-rprx-vision）不能与 ws/grpc/http 等 transport 同用")
+
+    tags, ports = used_tags_ports(env)
+    if tag in tags:
+        raise CliError(EXIT_CONFLICT, f"tag 已存在: {tag}")
+    port = getattr(args, "port", None)
+    if port is not None:
+        if not (1 <= int(port) <= 65535):
+            raise CliError(EXIT_USAGE, f"非法端口: {port}")
+        port = int(port)
+        if port in ports:
+            raise CliError(EXIT_CONFLICT, f"端口已被现有节点占用: {port}")
+    else:
+        port = pick_port(ports)
+    listen = getattr(args, "listen", None) or "::"
+    domain = getattr(args, "domain", None)
+    sni = getattr(args, "sni", None) or domain or (
+        "www.microsoft.com" if proto in ("reality", "shadowtls") else "example.com")
+    server = getattr(args, "server", None) or domain or "127.0.0.1"
+    username = getattr(args, "username", None) or "user"
+    uid = getattr(args, "uuid", None) or str(uuid_mod.uuid4())
+    password = getattr(args, "password", None) or gen_password()
+    warnings = []
+    if server == "127.0.0.1" and not getattr(args, "server", None):
+        warnings.append("未给 --server，客户端配置 server 暂填 127.0.0.1，上线前请改成服务器地址")
+
+    # TLS / 证书
+    cert_arg, key_arg = getattr(args, "cert", None), getattr(args, "key", None)
+    if bool(cert_arg) != bool(key_arg):
+        raise CliError(EXIT_USAGE, "--cert 与 --key 必须同时提供")
+    tls_mode, cert_path, key_path = "none", None, None
+    if meta_info["tls"] == "tls":
+        if cert_arg:
+            if not Path(cert_arg).is_file():
+                raise CliError(EXIT_NOT_FOUND, f"证书文件不存在: {cert_arg}")
+            if not Path(key_arg).is_file():
+                raise CliError(EXIT_NOT_FOUND, f"私钥文件不存在: {key_arg}")
+            tls_mode, cert_path, key_path = "provided", str(cert_arg), str(key_arg)
+        else:
+            # 无 cert 默认自签（--self-signed 显式指定亦然）
+            tls_mode = "self-signed"
+            cert_path = str(env.root / "certs" / f"{tag}.crt")
+            key_path = str(env.root / "certs" / f"{tag}.key")
+    elif cert_arg:
+        warnings.append(f"协议 {proto} 不使用 --cert/--key，已忽略")
+    insecure = tls_mode == "self-signed"
+
+    def server_tls(alpn=None):
+        tls = {"enabled": True, "server_name": sni,
+               "certificate_path": cert_path, "key_path": key_path}
+        if alpn:
+            tls["alpn"] = alpn
+        return tls
+
+    def client_tls(alpn=None):
+        tls = {"enabled": True, "server_name": sni, "insecure": insecure}
+        if alpn:
+            tls["alpn"] = alpn
+        return tls
+
+    base_in = {"type": None, "tag": tag, "listen": listen, "listen_port": port}
+    base_out = {"type": None, "tag": tag, "server": server, "server_port": port}
+    inbounds, outbounds, creds = [], [], {}
+    tr = transport_obj(args, sni) if proto in TRANSPORT_PROTOS else None
+
+    if proto == "reality":
+        priv, pub = reality_keypair(env)
+        sid = secrets.token_hex(8)
+        ib = {**base_in, "type": "vless",
+              "users": [{"name": username, "uuid": uid, **({"flow": flow} if flow else {})}],
+              "tls": {"enabled": True, "server_name": sni,
+                      "reality": {"enabled": True,
+                                  "handshake": {"server": sni, "server_port": 443},
+                                  "private_key": priv, "short_id": [sid]}}}
+        ob = {**base_out, "type": "vless", "uuid": uid,
+              **({"flow": flow} if flow else {}),
+              "tls": {"enabled": True, "server_name": sni,
+                      "utls": {"enabled": True, "fingerprint": "chrome"},
+                      "reality": {"enabled": True, "public_key": pub, "short_id": sid}}}
+        if tr:
+            ib["transport"], ob["transport"] = tr, tr
+        inbounds, outbounds = [ib], [ob]
+        creds = {"uuid": uid, "flow": flow, "public_key": pub, "short_id": sid}
+        tls_mode = "reality"
+    elif proto in ("vless", "vmess", "trojan"):
+        if proto == "vless":
+            user = {"name": username, "uuid": uid, **({"flow": flow} if flow else {})}
+            ob = {**base_out, "type": "vless", "uuid": uid,
+                  **({"flow": flow} if flow else {}), "tls": client_tls()}
+            creds = {"uuid": uid, "flow": flow}
+        elif proto == "vmess":
+            user = {"name": username, "uuid": uid, "alterId": 0}
+            ob = {**base_out, "type": "vmess", "uuid": uid, "security": "auto",
+                  "alter_id": 0, "tls": client_tls()}
+            creds = {"uuid": uid}
+        else:
+            user = {"name": username, "password": password}
+            ob = {**base_out, "type": "trojan", "password": password, "tls": client_tls()}
+            creds = {"password": password}
+        ib = {**base_in, "type": proto, "users": [user], "tls": server_tls()}
+        if tr:
+            ib["transport"], ob["transport"] = tr, tr
+        inbounds, outbounds = [ib], [ob]
+    elif proto == "shadowsocks":
+        method = getattr(args, "method", None) or "2022-blake3-aes-128-gcm"
+        pw = ss_password(method, getattr(args, "password", None))
+        inbounds = [{**base_in, "type": "shadowsocks", "method": method, "password": pw}]
+        outbounds = [{**base_out, "type": "shadowsocks", "method": method, "password": pw}]
+        creds = {"method": method, "password": pw}
+    elif proto == "tuic":
+        congestion = getattr(args, "congestion", None) or "bbr"
+        inbounds = [{**base_in, "type": "tuic",
+                     "users": [{"name": username, "uuid": uid, "password": password}],
+                     "congestion_control": congestion, "tls": server_tls(["h3"])}]
+        outbounds = [{**base_out, "type": "tuic", "uuid": uid, "password": password,
+                      "congestion_control": congestion, "tls": client_tls(["h3"])}]
+        creds = {"uuid": uid, "password": password, "congestion_control": congestion}
+    elif proto == "hysteria2":
+        ib = {**base_in, "type": "hysteria2",
+              "users": [{"name": username, "password": password}], "tls": server_tls(["h3"])}
+        ob = {**base_out, "type": "hysteria2", "password": password, "tls": client_tls(["h3"])}
+        if getattr(args, "up_mbps", None):
+            ib["up_mbps"], ob["down_mbps"] = int(args.up_mbps), int(args.up_mbps)
+        if getattr(args, "down_mbps", None):
+            ib["down_mbps"], ob["up_mbps"] = int(args.down_mbps), int(args.down_mbps)
+        obfs_pw = getattr(args, "obfs_password", None)
+        obfs_type = getattr(args, "obfs_type", None)
+        if obfs_type and not obfs_pw:
+            obfs_pw = gen_password()
+        if obfs_pw:
+            obfs = {"type": obfs_type or "salamander", "password": obfs_pw}
+            ib["obfs"], ob["obfs"] = obfs, dict(obfs)
+            creds["obfs"] = obfs
+        if getattr(args, "masquerade", None):
+            ib["masquerade"] = args.masquerade
+        if getattr(args, "bbr_profile", None):
+            ib["bbr_profile"] = ob["bbr_profile"] = args.bbr_profile
+        if getattr(args, "disable_chrome_parrot", False):
+            ob["disable_chrome_parrot"] = True  # 客户端 QUIC 指纹选项（sing-box 1.14+）
+        inbounds, outbounds = [ib], [ob]
+        creds.update({"password": password})
+    elif proto == "anytls":
+        inbounds = [{**base_in, "type": "anytls",
+                     "users": [{"name": username, "password": password}],
+                     "tls": server_tls(["h2", "http/1.1"])}]
+        outbounds = [{**base_out, "type": "anytls", "password": password,
+                      "tls": client_tls(["h2", "http/1.1"])}]
+        creds = {"password": password}
+    elif proto == "naive":
+        inbounds = [{**base_in, "type": "naive",
+                     "users": [{"username": username, "password": password}],
+                     "tls": {"enabled": True, "certificate_path": cert_path, "key_path": key_path}}]
+        # naive 客户端 TLS 只支持 server_name/certificate 等，无 insecure 字段
+        ob_tls = {"enabled": True, "server_name": sni}
+        outbounds = [{**base_out, "type": "naive", "username": username,
+                      "password": password, "tls": ob_tls}]
+        creds = {"username": username, "password": password}
+        warnings.append("naive 客户端需带 libcronet.so 的构建；自签证书时客户端配置内嵌证书 PEM 做 pin")
+    elif proto == "shadowtls":
+        inner_tag = f"{tag}-inner"
+        if inner_tag in tags:
+            raise CliError(EXIT_CONFLICT, f"tag 已存在: {inner_tag}")
+        inner_port = pick_port(ports, planned=[port])
+        method = getattr(args, "method", None) or "2022-blake3-aes-128-gcm"
+        ss_pw = ss_password(method, None)
+        inbounds = [
+            {**base_in, "type": "shadowtls", "version": 3, "detour": inner_tag,
+             "handshake": {"server": sni, "server_port": 443}, "strict_mode": True,
+             "users": [{"name": username, "password": password}]},
+            {"type": "shadowsocks", "tag": inner_tag, "listen": "127.0.0.1",
+             "listen_port": inner_port, "method": method, "password": ss_pw},
+        ]
+        outbounds = [
+            {"type": "shadowsocks", "tag": tag, "detour": f"{tag}-shadowtls",
+             "method": method, "password": ss_pw},
+            {"type": "shadowtls", "tag": f"{tag}-shadowtls", "server": server,
+             "server_port": port, "version": 3, "password": password,
+             "tls": {"enabled": True, "server_name": sni}},
+        ]
+        creds = {"password": password, "inner_method": method, "inner_password": ss_pw,
+                 "inner_port": inner_port}
+        tls_mode = "shadowtls"
+    elif proto == "snell":
+        version = int(getattr(args, "version", None) or 5)
+        if version not in (5, 6):
+            raise CliError(EXIT_USAGE, "snell --version 只支持 5 或 6（服务端）")
+        psk = getattr(args, "psk", None) or getattr(args, "password", None) or gen_password(24)
+        if version == 6 and len(psk.encode()) < 12:
+            raise CliError(EXIT_USAGE, "snell v6 PSK 至少 12 字节")
+        inbounds = [{**base_in, "type": "snell", "version": version, "psk": psk}]
+        # 服务端 v5 ↔ 客户端 v4（同线格式），v6 ↔ v6
+        outbounds = [{**base_out, "type": "snell",
+                      "version": 4 if version == 5 else 6, "psk": psk}]
+        creds = {"psk": psk, "server_version": version,
+                 "client_version": 4 if version == 5 else 6}
+    else:  # pragma: no cover
+        raise CliError(EXIT_USAGE, f"未知协议: {proto}")
+
+    cfg_file = env.config_dir / f"{proto}-{tag}.json"
+    client_file = env.out_dir / f"sb_client-{tag}.json"
+    meta_file = env.out_dir / f"sb_meta-{tag}.json"
+    for f in (cfg_file, client_file, meta_file):
+        if f.exists():
+            raise CliError(EXIT_CONFLICT, f"目标文件已存在（疑似重名节点）: {f}")
+    meta = {
+        "tag": tag, "proto": proto, "server": server, "port": port, "listen": listen,
+        "sni": sni, "transport": transport, "created_at": now_iso(),
+        "config_file": str(cfg_file), "client_file": str(client_file),
+        "credentials": creds, "exposure": meta_info["exposure"], "risk": meta_info["risk"],
+        "recommended": meta_info["recommended"], "warnings": warnings,
+        "tls": {"mode": tls_mode, "cert": cert_path, "key": key_path,
+                "insecure": insecure, "cert_sha256": None,
+                "note": ("自签证书：客户端 tls.insecure=true，或 pin 证书 SHA256 指纹（cert_sha256）"
+                         if insecure else None)},
+    }
+    return {"tag": tag, "proto": proto, "port": port, "inbounds": inbounds,
+            "outbounds": outbounds, "meta": meta, "cfg_file": cfg_file,
+            "client_file": client_file, "meta_file": meta_file, "tls_mode": tls_mode}
+
+
+def add_node(env, proto, args):
+    spec = build_node(env, proto, args)
+    extra = [spec["client_file"], spec["meta_file"]]
+    if spec["tls_mode"] == "self-signed":
+        extra += [Path(spec["meta"]["tls"]["cert"]), Path(spec["meta"]["tls"]["key"])]
+
+    def do_write():
+        if spec["tls_mode"] == "self-signed":
+            crt, _key = gen_self_signed(env, spec["tag"], spec["meta"]["sni"])
+            spec["meta"]["tls"]["cert_sha256"] = cert_fingerprint(crt)
+            if proto == "naive":  # 内嵌 PEM pin（naive 客户端无 insecure）
+                pem = crt.read_text(encoding="utf-8").strip().splitlines()
+                spec["outbounds"][0]["tls"]["certificate"] = pem
+        elif spec["meta"]["tls"]["cert"]:
+            spec["meta"]["tls"]["cert_sha256"] = cert_fingerprint(spec["meta"]["tls"]["cert"])
+        write_json(spec["cfg_file"], {"inbounds": spec["inbounds"]})
+        write_json(spec["client_file"], {"outbounds": spec["outbounds"]})
+        write_json(spec["meta_file"], spec["meta"])
+        return spec
+
+    spec, svc = transact(env, do_write, extra_paths=extra,
+                         no_restart=getattr(args, "no_restart", False))
+    m = spec["meta"]
+    data = {"tag": m["tag"], "proto": proto, "server": m["server"], "port": m["port"],
+            "listen": m["listen"], "sni": m["sni"], "transport": m["transport"],
+            "config_file": m["config_file"], "client_file": m["client_file"],
+            "meta_file": str(spec["meta_file"]), "credentials": m["credentials"],
+            "tls": m["tls"], "warnings": m["warnings"], **svc}
+    return data
+
+
+def cmd_node_add(env, args):
+    data = add_node(env, args.proto, args)
+    text = (f"已添加 {data['proto']} 节点 {data['tag']} {data['server']}:{data['port']}\n"
+            f"config={data['config_file']}\nclient={data['client_file']}\nmeta={data['meta_file']}\n"
+            f"credentials={json.dumps(data['credentials'], ensure_ascii=False)}")
+    if data["warnings"]:
+        text += "\n警告: " + "；".join(data["warnings"])
+    return Result(EXIT_OK, data, text)
+
+
+# ---------------------------------------------------------------- batch
+def cmd_batch_list(env, args):
+    items = [{"proto": p, "exposure": m["exposure"], "risk": m["risk"],
+              "recommended": m["recommended"], "tls": m["tls"], "desc": m["desc"]}
+             for p, m in PROTOCOLS.items()]
+    data = {"protocols": items, "recommended": RECOMMENDED}
+    lines = [f"{i['proto']}\texposure={i['exposure']}\trisk={i['risk']}"
+             f"\trecommended={str(i['recommended']).lower()}\t{i['desc']}" for i in items]
+    return Result(EXIT_OK, data, "\n".join(lines))
+
+
+def batch_select(args):
+    chosen = [bool(getattr(args, "select", None)), bool(getattr(args, "recommended", False)),
+              bool(getattr(args, "all", False))]
+    if sum(chosen) > 1:
+        raise CliError(EXIT_USAGE, "--select / --recommended / --all 只能选一个")
+    if getattr(args, "all", False):
+        return list(PROTOCOLS), "all"
+    if getattr(args, "select", None):
+        protos = []
+        for p in args.select.split(","):
+            p = p.strip()
+            if not p:
+                continue
+            if p not in PROTOCOLS:
+                raise CliError(EXIT_USAGE, f"未知协议: {p}（可选: {', '.join(PROTOCOLS)}）")
+            if p not in protos:
+                protos.append(p)
+        if not protos:
+            raise CliError(EXIT_USAGE, "--select 为空")
+        return protos, "select"
+    return list(RECOMMENDED), "recommended"
+
+
+def cmd_batch_add(env, args):
+    protos, mode = batch_select(args)
+    if mode == "all":
+        log("警告: --all 将创建全部 11 个协议节点，暴露面最大（公开端口/CDN/UDP/兼容型全开），"
+            "请确认防火墙与风险")
+        if not getattr(args, "yes", False) and not getattr(args, "dry_run", False):
+            raise CliError(EXIT_USAGE, "batch add --all 必须加 --yes 确认（或先 --dry-run 预览）")
+    if bool(getattr(args, "cert", None)) != bool(getattr(args, "key", None)):
+        raise CliError(EXIT_USAGE, "--cert 与 --key 必须同时提供")
+
+    _tags, used_ports = used_tags_ports(env)
+    planned_ports, plan = [], []
+    next_port = getattr(args, "port_start", None)
+    if next_port is not None and not (1 <= int(next_port) <= 65535):
+        raise CliError(EXIT_USAGE, f"非法 --port-start: {next_port}")
+    for proto in protos:
+        if next_port is not None:
+            port = int(next_port)
+            while port in used_ports or port in planned_ports:
+                port += 1
+            if port > 65535:
+                raise CliError(EXIT_USAGE, "--port-start 起可用端口不足")
+            next_port = port + 1
+        else:
+            port = pick_port(used_ports, planned_ports)
+        planned_ports.append(port)
+        plan.append({"proto": proto, "tag": f"{proto}01", "port": port,
+                     "exposure": PROTOCOLS[proto]["exposure"],
+                     "risk": PROTOCOLS[proto]["risk"],
+                     "recommended": PROTOCOLS[proto]["recommended"]})
+
+    if getattr(args, "dry_run", False):
+        data = {"dry_run": True, "mode": mode, "plan": plan}
+        lines = [f"[dry-run] {i['proto']}\t{i['tag']}\tport={i['port']}"
+                 f"\texposure={i['exposure']}\trisk={i['risk']}" for i in plan]
+        return Result(EXIT_OK, data, "\n".join(lines))
+
+    results = []
+    for item in plan:
+        node_args = argparse.Namespace(
+            tag=item["tag"], port=item["port"],
+            listen=getattr(args, "listen", None), server=getattr(args, "server", None),
+            domain=getattr(args, "domain", None), sni=getattr(args, "domain", None),
+            cert=getattr(args, "cert", None), key=getattr(args, "key", None),
+            self_signed=getattr(args, "self_signed", False),
+            uuid=None, password=None, username=None, transport="tcp", path=None,
+            service_name=None, flow=None, method=None, congestion=None,
+            obfs_password=None, obfs_type=None, up_mbps=None, down_mbps=None,
+            version=None, psk=None, masquerade=None, bbr_profile=None,
+            disable_chrome_parrot=False, no_restart=getattr(args, "no_restart", False))
+        try:
+            data = add_node(env, item["proto"], node_args)
+            results.append({"proto": item["proto"], "tag": item["tag"], "port": item["port"],
+                            "ok": True, "code": EXIT_OK, "error": None, "data": data})
+            log(f"batch: {item['proto']} ok ({item['tag']}:{item['port']})")
+        except CliError as e:
+            results.append({"proto": item["proto"], "tag": item["tag"], "port": item["port"],
+                            "ok": False, "code": e.code, "error": e.message, "data": e.data})
+            log(f"batch: {item['proto']} 失败 code={e.code}: {e.message}")
+    ok_n = sum(1 for r in results if r["ok"])
+    data = {"dry_run": False, "mode": mode, "plan": plan, "results": results,
+            "succeeded": ok_n, "failed": len(results) - ok_n}
+    lines = [f"{r['proto']}\t{r['tag']}\tport={r['port']}\t"
+             + ("ok" if r["ok"] else f"FAIL code={r['code']}: {r['error']}") for r in results]
+    if ok_n == len(results):
+        return Result(EXIT_OK, data, "\n".join(lines))
+    if ok_n > 0:
+        raise CliError(EXIT_PARTIAL, f"批量部分成功: {ok_n}/{len(results)}", data)
+    raise CliError(EXIT_FAIL, f"批量全部失败: 0/{len(results)}", data)
+
+
+# ---------------------------------------------------------------- kernel
+def arch_name():
+    m = platform.machine().lower()
+    if m in ("x86_64", "amd64"):
+        return "amd64"
+    if m in ("aarch64", "arm64"):
+        return "arm64"
+    raise CliError(EXIT_FAIL, f"不支持的架构: {platform.machine()}（仅 amd64/arm64）")
+
+
+def http_get(url, timeout=120):
+    req = urllib.request.Request(url, headers={"User-Agent": "sbcli/1.0",
+                                               "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except (urllib.error.URLError, OSError) as e:
+        raise CliError(EXIT_FAIL, f"下载失败 {url}: {e}")
+
+
+def kernel_install(env, version=None):
+    """官方 GitHub release tarball → 校验 digest → 备份旧 bin/lib → 安装 → check/验活 → 失败回滚。"""
+    env.ensure_dirs()
+    arch = arch_name()
+    api = (os.environ.get("SB_GITHUB_API_BASE") or "https://api.github.com").rstrip("/")
+    if version:
+        v = version.lstrip("v")
+        url = f"{api}/repos/SagerNet/sing-box/releases/tags/v{v}"
+    else:
+        url = f"{api}/repos/SagerNet/sing-box/releases/latest"
+    try:
+        release = json.loads(http_get(url, timeout=60))
+    except json.JSONDecodeError as e:
+        raise CliError(EXIT_FAIL, f"GitHub release API 返回非法 JSON: {e}")
+    tag_name = release.get("tag_name") or ""
+    ver = tag_name.lstrip("v") or (version or "").lstrip("v")
+    if not ver:
+        raise CliError(EXIT_FAIL, "无法确定 sing-box 版本（release 无 tag_name）")
+    asset_name = f"sing-box-{ver}-linux-{arch}.tar.gz"
+    asset = next((a for a in release.get("assets") or [] if a.get("name") == asset_name), None)
+    if not asset:
+        raise CliError(EXIT_FAIL, f"release {tag_name} 无资产 {asset_name}")
+    digest = asset.get("digest") or ""
+    expected_sha = digest.split(":", 1)[1].lower() if digest.startswith("sha256:") else None
+    log(f"kernel: 下载 {asset_name}（{tag_name}）")
+    blob = http_get(asset["browser_download_url"], timeout=300)
+    actual_sha = hashlib.sha256(blob).hexdigest()
+    if expected_sha and actual_sha != expected_sha:
+        raise CliError(EXIT_FAIL, f"sha256 校验失败: 期望 {expected_sha}，实际 {actual_sha}")
+    if not expected_sha:
+        log("警告: GitHub API 未提供 digest，未做 sha256 校验")
+
+    was_active = service_active(env)
+    with tempfile.TemporaryDirectory(prefix="sbcli-kernel-") as td:
+        td = Path(td)
+        tar_path = td / asset_name
+        tar_path.write_bytes(blob)
+        try:
+            with tarfile.open(tar_path, "r:gz") as tf:
+                members = [m for m in tf.getmembers() if m.isfile()]
+                bin_m = next((m for m in members if Path(m.name).name == "sing-box"), None)
+                lib_m = next((m for m in members if Path(m.name).name == "libcronet.so"), None)
+                if not bin_m:
+                    raise CliError(EXIT_FAIL, f"{asset_name} 内未找到 sing-box 二进制")
+                for m, dest in ((bin_m, td / "sing-box"), (lib_m, td / "libcronet.so")):
+                    if m is None:
+                        continue
+                    src = tf.extractfile(m)
+                    if src is None:
+                        raise CliError(EXIT_FAIL, f"无法提取 {m.name}")
+                    dest.write_bytes(src.read())
+        except tarfile.TarError as e:
+            raise CliError(EXIT_FAIL, f"tarball 解压失败: {e}")
+
+        backup_dir = env.backup_dir / "kernel-prev"
+        _backup_kernel(env, backup_dir)
+        try:
+            _install_kernel_files(env, td / "sing-box",
+                                  (td / "libcronet.so") if (td / "libcronet.so").is_file() else None)
+            ok, out, _ = check_config(env)
+            if not ok:
+                raise CliError(EXIT_FAIL, f"新内核 check 配置失败: {out[-2000:]}")
+            if was_active:
+                restart_and_verify(env)
+        except BaseException:
+            log("kernel: 安装失败，自动回滚旧内核")
+            _restore_kernel(env, backup_dir)
+            if was_active:
+                try:
+                    systemctl(env, "restart")
+                    wait_active(env, True, tries=10)
+                except Exception as e:
+                    log(f"警告: 回滚后重启服务失败: {e}")
+            raise
+    new_version, _ = kernel_version(env)
+    return {"version": new_version or ver, "release": tag_name, "asset": asset_name,
+            "arch": arch, "sha256": actual_sha, "digest_verified": bool(expected_sha),
+            "bin": str(env.bin), "libcronet": str(env.bin.parent / "libcronet.so"),
+            "libcronet_installed": (env.bin.parent / "libcronet.so").is_file(),
+            "backup": str(backup_dir), "was_active": was_active,
+            "restarted": was_active}
+
+
+def _backup_kernel(env, backup_dir: Path):
+    if backup_dir.is_dir():
+        shutil.rmtree(backup_dir)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    if env.bin.is_file():
+        shutil.copy2(env.bin, backup_dir / "sing-box")
+    lib = env.bin.parent / "libcronet.so"
+    if lib.is_file():
+        shutil.copy2(lib, backup_dir / "libcronet.so")
+    write_json(backup_dir / "manifest.json",
+               {"backed_up_at": now_iso(), "bin": str(env.bin),
+                "had_bin": env.bin.is_file(), "had_libcronet": lib.is_file()}, mode=0o644)
+
+
+def _install_kernel_files(env, new_bin: Path, new_lib):
+    env.bin.parent.mkdir(parents=True, exist_ok=True)
+    tmp = env.bin.with_name(env.bin.name + f".tmp{os.getpid()}")
+    shutil.copy2(new_bin, tmp)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, env.bin)
+    lib_dest = env.bin.parent / "libcronet.so"
+    if new_lib is not None:
+        tmp_lib = lib_dest.with_name(lib_dest.name + f".tmp{os.getpid()}")
+        shutil.copy2(new_lib, tmp_lib)
+        os.chmod(tmp_lib, 0o755)
+        os.replace(tmp_lib, lib_dest)
+    elif lib_dest.exists():
+        lib_dest.unlink()  # 新包无 libcronet，旧 lib 与新 bin 不匹配，移除（已备份）
+
+
+def _restore_kernel(env, backup_dir: Path):
+    old_bin, old_lib = backup_dir / "sing-box", backup_dir / "libcronet.so"
+    if old_bin.is_file():
+        _install_kernel_files(env, old_bin, old_lib if old_lib.is_file() else None)
+    else:
+        env.bin.unlink(missing_ok=True)
+        (env.bin.parent / "libcronet.so").unlink(missing_ok=True)
+
+
+def cmd_kernel(env, args):
+    if args.action == "status":
+        data = status_data(env)
+        data["arch"] = arch_name() if platform.machine().lower() in (
+            "x86_64", "amd64", "aarch64", "arm64") else platform.machine()
+        if not data["bin_exists"]:
+            raise CliError(EXIT_NOT_FOUND, f"sing-box 内核不存在: {env.bin}", data)
+        return Result(EXIT_OK, data,
+                      f"version={data['version']} bin={data['bin']} "
+                      f"libcronet={data['libcronet_exists']} service={data['service_state']}")
+    if args.action in ("install", "update"):
+        data = kernel_install(env, getattr(args, "version", None) if args.action == "install" else None)
+        return Result(EXIT_OK, data, f"内核已安装 {data['version']}（{data['asset']}）")
+    if args.action == "rollback":
+        backup_dir = env.backup_dir / "kernel-prev"
+        if not (backup_dir / "sing-box").is_file():
+            raise CliError(EXIT_NOT_FOUND, f"无内核备份可回滚: {backup_dir}/sing-box")
+        was_active = service_active(env)
+        state, _ = service_state(env)
+        with tempfile.TemporaryDirectory(prefix="sbcli-kernel-undo-") as td:
+            undo = Path(td)
+            _backup_kernel(env, undo / "cur")
+            try:
+                _restore_kernel(env, backup_dir)
+                ok, out, _ = check_config(env)
+                if not ok:
+                    raise CliError(EXIT_FAIL, f"回滚后 check 配置失败: {out[-2000:]}")
+                restarted = False
+                if was_active:  # 仅原本运行才重启验活；未装 unit/未运行不擅自启动
+                    restart_and_verify(env)
+                    restarted = True
+                else:
+                    log("服务原本未运行，跳过重启验活")
+            except BaseException:
+                _restore_kernel(env, undo / "cur")
+                if was_active:
+                    try:
+                        systemctl(env, "restart")
+                        wait_active(env, True, tries=10)
+                    except Exception:
+                        pass
+                raise
+        version, _ = kernel_version(env)
+        data = {"version": version, "bin": str(env.bin), "backup": str(backup_dir),
+                "was_active": was_active, "restarted": restarted}
+        return Result(EXIT_OK, data, f"内核已回滚到 {version}")
+    raise CliError(EXIT_USAGE, f"未知 kernel 动作: {args.action}")
+
+
+# ---------------------------------------------------------------- config check/backup/restore
+def cmd_config(env, args):
+    if args.action == "check":
+        if not (env.bin.is_file() and os.access(env.bin, os.X_OK)):
+            raise CliError(EXIT_NOT_FOUND, f"SB_BIN 不存在或不可执行: {env.bin}")
+        # 先本地 JSON 校验，给出明确文件
+        bad = []
+        if env.config_dir.is_dir():
+            for f in sorted(env.config_dir.glob("*.json")):
+                try:
+                    read_json(f)
+                except Exception as e:
+                    bad.append({"file": str(f), "error": str(e)})
+        if bad:
+            raise CliError(EXIT_CONFLICT, f"config JSON 非法: {bad[0]['file']}: {bad[0]['error']}",
+                           {"ok": False, "bad_files": bad})
+        ok, out, _ = check_config(env)
+        nodes, endpoints, files = scan_config(env)
+        data = {"ok": ok, "output": out, "config_dir": str(env.config_dir),
+                "files": len(files), "nodes": len([n for n in nodes if n.get("tag")]),
+                "endpoints": len(endpoints)}
+        if not ok:
+            raise CliError(EXIT_CONFLICT, f"sing-box check 失败: {out[-2000:]}", data)
+        return Result(EXIT_OK, data, f"config check ok（{len(files)} 文件）")
+    if args.action == "backup":
+        env.ensure_dirs()
+        name = getattr(args, "name", None) or (
+            "config-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+        if not TAG_RE.match(name):
+            raise CliError(EXIT_USAGE, f"非法备份名: {name}")
+        dest = env.backup_dir / name
+        if dest.exists():
+            raise CliError(EXIT_CONFLICT, f"备份已存在: {dest}")
+        dest.mkdir(parents=True)
+        count = 0
+        if env.config_dir.is_dir():
+            for f in sorted(env.config_dir.iterdir()):
+                if f.is_file():
+                    shutil.copy2(f, dest / f.name)
+                    count += 1
+        write_json(dest / "manifest.json",
+                   {"name": name, "created_at": now_iso(),
+                    "config_dir": str(env.config_dir), "files": count}, mode=0o644)
+        data = {"name": name, "path": str(dest), "files": count}
+        return Result(EXIT_OK, data, f"已备份 config → {dest}（{count} 文件）")
+    if args.action == "restore":
+        if not getattr(args, "yes", False):
+            raise CliError(EXIT_USAGE, "config restore 必须加 --yes")
+        src = Path(args.name)
+        if not src.is_absolute():
+            src = env.backup_dir / args.name
+        src = src.resolve()
+        if env.backup_dir.resolve() not in src.parents and src != env.backup_dir.resolve():
+            raise CliError(EXIT_USAGE, f"restore 来源必须位于 SB_BACKUP_DIR 内: {src}")
+        if not src.is_dir():
+            raise CliError(EXIT_NOT_FOUND, f"备份不存在: {src}")
+
+        def do_restore():
+            if env.config_dir.is_dir():
+                shutil.rmtree(env.config_dir)
+            env.config_dir.mkdir(parents=True)
+            count = 0
+            for f in sorted(src.iterdir()):
+                if f.is_file() and f.name != "manifest.json":
+                    shutil.copy2(f, env.config_dir / f.name)
+                    count += 1
+            return {"restored_from": str(src), "files": count}
+
+        data, svc = transact(env, do_restore,
+                             no_restart=getattr(args, "no_restart", False))
+        data.update(svc)
+        return Result(EXIT_OK, data, f"已从 {src} 恢复 config（{data['files']} 文件）")
+    raise CliError(EXIT_USAGE, f"未知 config 动作: {args.action}")
+
+
+# ---------------------------------------------------------------- endpoint (wireguard)
+def cmd_endpoint_list(env, args):
+    _nodes, endpoints, _ = scan_config(env)
+    items = []
+    for e in endpoints:
+        ep = dict(e["endpoint"])
+        ep.pop("private_key", None)  # 私钥永不回显
+        items.append({"tag": e["tag"], "type": e["type"], "file": e["file"], "endpoint": ep})
+    data = {"endpoints": items, "count": len(items)}
+    lines = [f"{i['tag']}\t{i['type']}\t{i['file']}" for i in items] or ["(无 endpoint)"]
+    return Result(EXIT_OK, data, "\n".join(lines))
+
+
+def parse_peer_endpoint(value):
+    m = re.match(r"^\[(.+)\]:(\d+)$", value or "")
+    if m:
+        host, port = m.group(1), int(m.group(2))
+    elif value and value.rsplit(":", 1)[-1].isdigit() and ":" in value:
+        host, port = value.rsplit(":", 1)
+        port = int(port)
+    else:
+        raise CliError(EXIT_USAGE, f"非法 --peer-endpoint（需 host:port）: {value}")
+    if not host or not (1 <= port <= 65535):
+        raise CliError(EXIT_USAGE, f"非法 --peer-endpoint: {value}")
+    return host, port
+
+
+def cmd_endpoint_add(env, args):
+    if args.kind != "wireguard":
+        raise CliError(EXIT_USAGE, f"endpoint 只支持 wireguard，收到: {args.kind}")
+    # 私钥不走 argv：只从环境变量或文件读
+    if bool(args.private_key_env) == bool(args.private_key_file):
+        raise CliError(EXIT_USAGE, "必须且只能给一个: --private-key-env VAR 或 --private-key-file PATH")
+    if args.private_key_env:
+        private_key = (os.environ.get(args.private_key_env) or "").strip()
+        if not private_key:
+            raise CliError(EXIT_USAGE, f"环境变量 {args.private_key_env} 为空/未设置（WireGuard 私钥）")
+    else:
+        p = Path(args.private_key_file)
+        if not p.is_file():
+            raise CliError(EXIT_NOT_FOUND, f"私钥文件不存在: {p}")
+        private_key = p.read_text(encoding="utf-8").strip()
+        if not private_key:
+            raise CliError(EXIT_USAGE, f"私钥文件为空: {p}")
+    if not args.peer_public_key:
+        raise CliError(EXIT_USAGE, "缺 --peer-public-key")
+    if not args.address:
+        raise CliError(EXIT_USAGE, "缺 --address（如 10.0.0.2/32）")
+    if not args.peer_endpoint:
+        raise CliError(EXIT_USAGE, "缺 --peer-endpoint（如 1.2.3.4:51820）")
+    peer_host, peer_port = parse_peer_endpoint(args.peer_endpoint)
+    tag = args.tag or "wg01"
+    if not TAG_RE.match(tag):
+        raise CliError(EXIT_USAGE, f"非法 tag: {tag}")
+    tags, _ports = used_tags_ports(env)
+    if tag in tags:
+        raise CliError(EXIT_CONFLICT, f"tag 已存在: {tag}")
+    cfg_file = env.config_dir / f"endpoint-{tag}.json"
+    if cfg_file.exists():
+        raise CliError(EXIT_CONFLICT, f"目标文件已存在: {cfg_file}")
+    addresses = [a.strip() for a in args.address.split(",") if a.strip()]
+    allowed = [a.strip() for a in (args.allowed_ips or "0.0.0.0/0,::/0").split(",") if a.strip()]
+    ep = {"type": "wireguard", "tag": tag, "mtu": int(args.mtu or 1408),
+          "address": addresses, "private_key": private_key,
+          "peers": [{"address": peer_host, "port": peer_port,
+                     "public_key": args.peer_public_key, "allowed_ips": allowed,
+                     "persistent_keepalive_interval": int(args.keepalive or 25)}]}
+    if args.listen_port:
+        if not (1 <= int(args.listen_port) <= 65535):
+            raise CliError(EXIT_USAGE, f"非法 --listen-port: {args.listen_port}")
+        ep["listen_port"] = int(args.listen_port)
+
+    def do_write():
+        write_json(cfg_file, {"endpoints": [ep]})
+        return {"tag": tag, "type": "wireguard", "config_file": str(cfg_file),
+                "address": addresses, "peer_endpoint": f"{peer_host}:{peer_port}",
+                "peer_public_key": args.peer_public_key, "allowed_ips": allowed}
+
+    data, svc = transact(env, do_write, no_restart=getattr(args, "no_restart", False))
+    data.update(svc)
+    return Result(EXIT_OK, data, f"已添加 wireguard endpoint {tag}（{cfg_file}）")
+
+
+# ---------------------------------------------------------------- uninstall
+def cmd_uninstall(env, args):
+    if not getattr(args, "force", False):
+        raise CliError(EXIT_USAGE, "uninstall 必须加 --force")
+    if getattr(args, "purge", False):
+        if not getattr(args, "yes", False):
+            raise CliError(EXIT_USAGE, "uninstall --purge 删除 SB_ROOT，必须再加 --yes")
+        root = env.root.resolve()
+        if str(root) in ("/", "/root", "/home", "/etc", "/usr", "/var") or len(root.parts) < 3:
+            raise CliError(EXIT_USAGE, f"拒绝 purge 过于宽泛的 SB_ROOT: {root}")
+    state, _detail = service_state(env)
+    stopped = False
+    if state != "unavailable":
+        p = systemctl(env, "stop")
+        systemctl(env, "disable")
+        stopped = p.returncode == 0 and wait_active(env, False, tries=10)
+        if not stopped:
+            log(f"警告: 服务 {env.service} 停止未确认（state={service_state(env)[0]}）")
+    unit = env.unit_dir / f"{env.service}.service"
+    removed_unit = False
+    if unit.is_file():
+        unit.unlink()
+        removed_unit = True
+        exe = shutil.which("systemctl")
+        if exe and state != "unavailable":
+            run([exe, "daemon-reload"], timeout=30)
+    purged = False
+    if getattr(args, "purge", False):
+        shutil.rmtree(env.root, ignore_errors=False)
+        purged = True
+    data = {"service": env.service, "service_stopped": stopped,
+            "unit": str(unit), "removed_unit": removed_unit,
+            "purged": purged, "root": str(env.root)}
+    return Result(EXIT_OK, data,
+                  f"已卸载服务 {env.service}（unit 删除={removed_unit}，purge={purged}）")
+
+
+# ---------------------------------------------------------------- CLI parsing / main
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise CliError(EXIT_USAGE, f"用法错误: {message}（--help 查看用法）")
+
+
+def add_yes_json(p):
+    # 子命令后也允许 --yes/--json；SUPPRESS 保证不覆盖全局值
+    p.add_argument("--yes", action="store_true", default=argparse.SUPPRESS,
+                   help="确认破坏性操作")
+    p.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                   help="JSON 输出（建议放在子命令前）")
+
+
+def build_parser():
+    parser = Parser(prog="sbcli.py", description="sing-box 服务端非交互 CLI（见文件头说明）")
+    parser.add_argument("--json", action="store_true", help="stdout 输出 {ok,code,data,error}")
+    parser.add_argument("--yes", action="store_true", help="确认破坏性操作")
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    sub.add_parser("status", help="服务/内核/节点总状态（服务未 active 退出 1）")
+
+    p = sub.add_parser("service", help="systemd 服务管理")
+    p.add_argument("action", choices=["status", "start", "stop", "restart"])
+
+    p = sub.add_parser("node", help="节点管理")
+    nsub = p.add_subparsers(dest="node_action", metavar="ACTION")
+    nsub.add_parser("list", help="列出节点")
+    sp = nsub.add_parser("show", help="查看节点")
+    sp.add_argument("tag")
+    sp = nsub.add_parser("del", help="删除节点（需 --yes）")
+    sp.add_argument("tag")
+    sp.add_argument("--no-restart", action="store_true")
+    add_yes_json(sp)
+    sp = nsub.add_parser("add", help="添加节点")
+    sp.add_argument("proto", choices=sorted(PROTOCOLS))
+    sp.add_argument("--port", type=int)
+    sp.add_argument("--listen")
+    sp.add_argument("--tag")
+    sp.add_argument("--server", help="客户端配置里的服务器地址")
+    sp.add_argument("--domain", help="域名（同时作 SNI/默认 server）")
+    sp.add_argument("--sni")
+    sp.add_argument("--cert")
+    sp.add_argument("--key")
+    sp.add_argument("--self-signed", action="store_true",
+                    help="自签证书（TLS 协议无 --cert 时默认自签）")
+    sp.add_argument("--uuid")
+    sp.add_argument("--password")
+    sp.add_argument("--username")
+    sp.add_argument("--transport", choices=["ws", "grpc", "http", "httpupgrade", "tcp"],
+                    default="tcp")
+    sp.add_argument("--path")
+    sp.add_argument("--service-name")
+    sp.add_argument("--flow", help="如 xtls-rprx-vision（reality 默认）")
+    sp.add_argument("--method", help="shadowsocks 加密方法")
+    sp.add_argument("--congestion", choices=["bbr", "cubic", "reno", "new_reno"],
+                    help="tuic 拥塞控制")
+    sp.add_argument("--obfs-password", help="hysteria2 obfs 密码")
+    sp.add_argument("--obfs-type", choices=["salamander", "gecko"],
+                    help="hysteria2 obfs 类型（gecko 需 sing-box 1.14+）")
+    sp.add_argument("--up-mbps", type=int)
+    sp.add_argument("--down-mbps", type=int)
+    sp.add_argument("--version", type=int, choices=[5, 6], help="snell 服务端版本")
+    sp.add_argument("--psk", help="snell PSK")
+    sp.add_argument("--masquerade", help="hysteria2 masquerade URL（如 https://example.com）")
+    sp.add_argument("--bbr-profile", choices=["conservative", "standard", "aggressive"],
+                    help="hysteria2 BBR profile（1.14+）")
+    sp.add_argument("--disable-chrome-parrot", action="store_true",
+                    help="hysteria2 客户端禁用 Chrome QUIC 指纹 parrot（1.14+）")
+    sp.add_argument("--no-restart", action="store_true", help="写配置但不重启服务")
+
+    p = sub.add_parser("batch", help="批量生成")
+    bsub = p.add_subparsers(dest="batch_action", metavar="ACTION")
+    bsub.add_parser("list", help="协议元数据（exposure/risk/recommended）")
+    sp = bsub.add_parser("add", help="批量添加（默认 --recommended）")
+    sp.add_argument("--select", help="逗号分隔协议，如 reality,hysteria2")
+    sp.add_argument("--recommended", action="store_true",
+                    help=f"推荐集: {','.join(RECOMMENDED)}（默认）")
+    sp.add_argument("--all", action="store_true", help="全部 11 协议（需 --yes）")
+    sp.add_argument("--dry-run", action="store_true", help="只预览计划端口，不写盘")
+    sp.add_argument("--port-start", type=int)
+    sp.add_argument("--server")
+    sp.add_argument("--listen")
+    sp.add_argument("--domain")
+    sp.add_argument("--cert")
+    sp.add_argument("--key")
+    sp.add_argument("--self-signed", action="store_true")
+    sp.add_argument("--no-restart", action="store_true")
+    add_yes_json(sp)
+
+    p = sub.add_parser("kernel", help="sing-box 内核管理")
+    ksub = p.add_subparsers(dest="kernel_action", metavar="ACTION")
+    ksub.add_parser("status")
+    sp = ksub.add_parser("install", help="安装指定/最新版（官方 GitHub release）")
+    sp.add_argument("--version", help="如 1.14.2（缺省最新）")
+    ksub.add_parser("update", help="更新到最新版")
+    ksub.add_parser("rollback", help="回滚到 backup/kernel-prev")
+
+    p = sub.add_parser("config", help="配置校验/备份/恢复")
+    csub = p.add_subparsers(dest="config_action", metavar="ACTION")
+    csub.add_parser("check")
+    sp = csub.add_parser("backup")
+    sp.add_argument("--name")
+    sp = csub.add_parser("restore", help="恢复备份（需 --yes）")
+    sp.add_argument("name", help="SB_BACKUP_DIR 下的备份名或路径")
+    sp.add_argument("--no-restart", action="store_true")
+    add_yes_json(sp)
+
+    p = sub.add_parser("endpoint", help="endpoint 管理（wireguard）")
+    esub = p.add_subparsers(dest="endpoint_action", metavar="ACTION")
+    esub.add_parser("list")
+    sp = esub.add_parser("add")
+    sp.add_argument("kind", choices=["wireguard"])
+    sp.add_argument("--tag")
+    sp.add_argument("--private-key-env", metavar="VAR",
+                    help="从环境变量 VAR 读私钥（密钥不走 argv）")
+    sp.add_argument("--private-key-file", metavar="PATH", help="从文件读私钥")
+    sp.add_argument("--peer-public-key")
+    sp.add_argument("--address", help="本端地址，逗号分隔，如 10.0.0.2/32")
+    sp.add_argument("--peer-endpoint", help="对端 host:port")
+    sp.add_argument("--allowed-ips", help="逗号分隔，默认 0.0.0.0/0,::/0")
+    sp.add_argument("--listen-port", type=int)
+    sp.add_argument("--mtu", type=int)
+    sp.add_argument("--keepalive", type=int)
+    sp.add_argument("--no-restart", action="store_true")
+
+    p = sub.add_parser("uninstall", help="停服务删 unit（需 --force；--purge 删 SB_ROOT 需 --yes）")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--purge", action="store_true")
+    add_yes_json(p)
+    return parser
+
+
+def dispatch(env, args):
+    cmd = args.command
+    if cmd == "status":
+        return cmd_status(env, args)
+    if cmd == "service":
+        return cmd_service(env, args)
+    if cmd == "node":
+        if args.node_action == "list":
+            return cmd_node_list(env, args)
+        if args.node_action == "show":
+            return cmd_node_show(env, args)
+        if args.node_action == "del":
+            return cmd_node_del(env, args)
+        if args.node_action == "add":
+            return cmd_node_add(env, args)
+        raise CliError(EXIT_USAGE, "node 需要子命令 list|show|del|add")
+    if cmd == "batch":
+        if args.batch_action == "list":
+            return cmd_batch_list(env, args)
+        if args.batch_action == "add":
+            return cmd_batch_add(env, args)
+        raise CliError(EXIT_USAGE, "batch 需要子命令 list|add")
+    if cmd == "kernel":
+        if not args.kernel_action:
+            raise CliError(EXIT_USAGE, "kernel 需要子命令 status|install|update|rollback")
+        args.action = args.kernel_action
+        return cmd_kernel(env, args)
+    if cmd == "config":
+        if not args.config_action:
+            raise CliError(EXIT_USAGE, "config 需要子命令 check|backup|restore")
+        args.action = args.config_action
+        return cmd_config(env, args)
+    if cmd == "endpoint":
+        if args.endpoint_action == "list":
+            return cmd_endpoint_list(env, args)
+        if args.endpoint_action == "add":
+            return cmd_endpoint_add(env, args)
+        raise CliError(EXIT_USAGE, "endpoint 需要子命令 list|add")
+    if cmd == "uninstall":
+        return cmd_uninstall(env, args)
+    raise CliError(EXIT_USAGE, "缺子命令（--help 查看用法）")
+
+
+def emit(json_mode, code, data, error, text=""):
+    if json_mode:
+        print(json.dumps({"ok": code == EXIT_OK, "code": code,
+                          "data": data, "error": error}, ensure_ascii=False))
+    elif error:
+        print(f"错误（code={code}）: {error}", file=sys.stderr)
+        if text:
+            print(text)
+        elif data is not None:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(text if text else json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    json_mode = "--json" in argv
+    # --help/-h 交给 argparse 正常打印（退出 0），不包 JSON
+    try:
+        args = build_parser().parse_args(argv)
+    except CliError as e:
+        emit(json_mode, e.code, e.data, e.message)
+        return e.code
+    except SystemExit as e:  # --help
+        return int(e.code or 0)
+    json_mode = bool(getattr(args, "json", False)) or json_mode
+    env = Env.from_os()
+    try:
+        result = dispatch(env, args)
+    except CliError as e:
+        emit(json_mode, e.code, e.data, e.message)
+        return e.code
+    except BrokenPipeError:
+        return EXIT_FAIL
+    except Exception as e:  # 兜底：运行失败，细节进 stderr
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        emit(json_mode, EXIT_FAIL, None, f"运行失败: {e}")
+        return EXIT_FAIL
+    emit(json_mode, result.code, result.data, None, result.text)
+    return result.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
