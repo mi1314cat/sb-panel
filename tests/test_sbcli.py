@@ -534,6 +534,102 @@ class SbcliTest(unittest.TestCase):
         self.assertEqual(payload["data"]["share_revoke_status"], "failed")
         self.assertTrue(payload["data"]["share_revoke_error"])
 
+    # ------------------------------------------------------------ share 包层 / set-endpoint
+    def _fake_share_scripts(self):
+        share_sh = Path(self.tmp.name) / "fake-share.sh"
+        share_sh.write_text(
+            "#!/bin/bash\n"
+            "echo \"$*\" >> \"$SB_ROOT/share-argv.log\"\n"
+            "case \"$1\" in\n"
+            "  create) echo \"http://198.51.100.10:9443/share/"
+            + "c" * 32 + "\" ;;\n"
+            "  create-all) echo \"https://share.example.com/share/"
+            + "d" * 32 + "\" ;;\n"
+            "  regen-aggregate) exit 0 ;;\n"
+            "  *) echo \"bad\" >&2; exit 1 ;;\n"
+            "esac\n")
+        share_client = Path(self.tmp.name) / "fake-share-client.py"
+        share_client.write_text(
+            "import json, sys\n"
+            "assert sys.argv[1] == 'list'\n"
+            "print(json.dumps([{'token': '" + "e" * 32 + "',"
+            " 'meta': {'tag': 'v1'}, 'used_count': 0, 'max_uses': 1}]))\n")
+        return {"SB_SHARE_SH": str(share_sh),
+                "SB_SHARE_CLIENT": str(share_client)}
+
+    def test_share_create_list_json_wrapper(self):
+        env = self._fake_share_scripts()
+        self.root.mkdir(parents=True, exist_ok=True)
+        p, payload = self.run_json("share", "create", "v1", "--max-uses", "2",
+                                   "--ttl-hours", "48", extra_env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(payload["data"]["token"], "c" * 32)
+        self.assertEqual(payload["data"]["ttl_hours"], 48)
+        p, payload = self.run_json("share", "create-all", extra_env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(payload["data"]["tag"], "all")
+        self.assertEqual(payload["data"]["token"], "d" * 32)
+        argv_log = (self.root / "share-argv.log").read_text()
+        self.assertIn("create v1 2 48", argv_log)
+        self.assertIn("create-all 1 24", argv_log)
+        p, payload = self.run_json("share", "list", extra_env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(payload["data"]["count"], 1)
+        self.assertEqual(payload["data"]["provider"], "sing-box")
+
+    def test_capabilities_declares_share_and_set_endpoint(self):
+        p, payload = self.run_json("capabilities")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        cmds = payload["data"]["commands"]
+        self.assertTrue(cmds["share.create"]["supported"])
+        self.assertTrue(cmds["server.node.set-endpoint"]["supported"])
+
+    def test_node_set_endpoint_ws_only_client_artifact(self):
+        env = self._fake_share_scripts()
+        p, payload = self.run_json(
+            "node", "add", "vless", "--port", "21012", "--tag", "v1",
+            "--server", "198.51.100.10", "--domain", "origin.example.com",
+            "--transport", "ws", "--path", "/ws")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        cfg_file = Path(payload["data"]["config_file"])
+        cfg_before = cfg_file.read_text()
+        p, payload = self.run_json(
+            "node", "set-endpoint", "--name", "v1",
+            "--server", "tunnel.example.com", "--sni", "tunnel.example.com",
+            "--port", "443", extra_env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = payload["data"]
+        self.assertFalse(data["server_config_changed"])
+        self.assertFalse(data["restarted"])
+        self.assertEqual(data["share_refresh"]["status"], "ok")
+        self.assertEqual(cfg_file.read_text(), cfg_before)  # inbound 不动
+        client = json.loads((self.root / "out" / "sb_client-v1.json").read_text())
+        ob = client["outbounds"][0]
+        self.assertEqual(ob["server"], "tunnel.example.com")
+        self.assertEqual(ob["server_port"], 443)
+        self.assertEqual(ob["tls"]["server_name"], "tunnel.example.com")
+        self.assertEqual(ob["transport"]["headers"]["Host"],
+                         "tunnel.example.com")
+        marker = json.loads((self.root / "out" / "sb_endpoint-v1.json").read_text())
+        self.assertEqual(marker["port"], 443)
+
+    def test_node_set_endpoint_refuses_non_tunnelable(self):
+        p, _ = self.run_json("node", "add", "shadowsocks", "--port", "21013",
+                             "--tag", "ss9", "--server", "198.51.100.10")
+        self.assertEqual(p.returncode, 0)
+        p, payload = self.run_json(
+            "node", "set-endpoint", "--name", "ss9",
+            "--server", "tunnel.example.com")
+        self.assertEqual(p.returncode, 3)
+        self.assertTrue(payload["data"]["unsupported"])
+        p, payload = self.run_json(
+            "node", "set-endpoint", "--name", "nope",
+            "--server", "tunnel.example.com")
+        self.assertEqual(p.returncode, 4)
+        p, _ = self.run_json("node", "set-endpoint", "--name", "ss9",
+                             "--server", "198.51.100.10")
+        self.assertEqual(p.returncode, 2)  # IP 不是隧道域名
+
     def test_uninstall_share_admin_token_never_leaves_loopback(self):
         p, payload = self.run_json(
             "uninstall", "--force",

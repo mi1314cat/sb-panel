@@ -500,6 +500,14 @@ _sb_share_verify_file() { # <产物文件> <索引文件>
         # CDN 节点: 服务端只听 127.0.0.1, 客户端连 域名:443 —— 端口不参与比对
         if [[ "$lip" == "127.0.0.1" || "$lip" == "::1" ]]; then continue; fi
         aport=$(jq -r --arg t "$tag" '.outbounds[]? | select(.tag == $t) | .server_port // empty' "$f" 2>/dev/null | head -1)
+        # Argo 隧道节点: sbcli node set-endpoint 写了 endpoint 标记, 客户端
+        # 端口是隧道域名端口(443)而非服务端监听端口 —— 与 CDN 同理不比对,
+        # 但标记端口必须与产物端口一致, 否则仍是旧产物, 照常判不一致。
+        local _ep="$SB_OUT_DIR/sb_endpoint-$tag.json"
+        if [[ -n "$aport" && -f "$_ep" ]] \
+           && jq -e --argjson p "$aport" '.port == $p' "$_ep" >/dev/null 2>&1; then
+            continue
+        fi
         if [[ -n "$aport" && -n "$lport" && "$aport" != "$lport" ]]; then
             print_error "分享内容里的端口 ($aport) 与真实监听配置 ($lport) 不一致: $tag"
             bad=1

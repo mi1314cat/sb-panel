@@ -6,6 +6,9 @@
     sbcli.py --json node add reality --port 443 --server 1.2.3.4 --domain www.microsoft.com
     sbcli.py --json --yes batch add --recommended --port-start 20000 --server 1.2.3.4
     sbcli.py node del reality01 --yes
+    sbcli.py --json share create-all --max-uses 1 --ttl-hours 24
+    sbcli.py --json share list
+    sbcli.py --json node set-endpoint --name v1 --server tunnel.example.com --port 443
 
 退出码: 0 成功 / 1 运行失败 / 2 用法错误 / 3 校验或冲突 /
         4 不存在 / 5 批量部分成功。
@@ -492,6 +495,171 @@ def cmd_node_del(env, args):
                          no_restart=getattr(args, "no_restart", False))
     data.update(svc)
     return Result(EXIT_OK, data, f"已删除节点 {args.tag}（{cfg_file}）")
+
+
+# ---------------------------------------------------------------- set-endpoint / capabilities
+_DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+# Argo/Cloudflare 隧道只转发 HTTP 系传输；Reality/UDP/裸 TCP 明确拒绝，不假成功。
+_TUNNEL_PROTOS = {"vless", "vmess", "trojan"}
+_TUNNEL_TRANSPORTS = {"ws", "grpc", "http", "httpupgrade"}
+
+
+def _valid_domain(value):
+    return bool(value) and bool(_DOMAIN_RE.match(value.strip().lower()))
+
+
+def cmd_capabilities(env, args):
+    cmds = {
+        "status": {"supported": True},
+        "node.list": {"supported": True},
+        "node.add": {"supported": True},
+        "node.del": {"supported": True},
+        "share.create": {"supported": True,
+                         "note": "包 conf/share.sh create/create-all，JSON 信封输出"},
+        "share.list": {"supported": True,
+                       "note": "包 conf/share_client.py list（provider=sing-box）"},
+        "server.node.set-endpoint": {
+            "supported": True,
+            "note": "只改客户端产物/meta 的 server/sni/port（Argo 隧道域名），"
+                    "不改服务端 inbound 监听；仅 vless/vmess/trojan + "
+                    "ws/grpc/http/httpupgrade，其余明确报 unsupported"},
+    }
+    return Result(EXIT_OK, {"project": "sing-box", "commands": cmds},
+                  json.dumps(cmds, ensure_ascii=False, indent=2))
+
+
+def _endpoint_rewrite_outbound(ob, server, sni, port, follow):
+    ob["server"] = server
+    ob["server_port"] = port
+    tls = ob.get("tls")
+    if isinstance(tls, dict) and tls.get("enabled", True):
+        tls["server_name"] = sni
+    tr = ob.get("transport")
+    if isinstance(tr, dict):
+        headers = tr.get("headers")
+        if isinstance(headers, dict) and headers.get("Host") in follow:
+            headers["Host"] = sni
+        if tr.get("host") in follow:
+            tr["host"] = sni
+        if isinstance(tr.get("host"), list):
+            tr["host"] = [sni if h in follow else h for h in tr["host"]]
+
+
+def cmd_node_set_endpoint(env, args):
+    """把节点客户端可见端点改到隧道域名（Argo attach 契约的 SB 原生实现）。
+
+    只改 out/sb_client-<tag>.json（及聚合 all 中同 tag outbound）、
+    sb_meta-<tag>.json（存在时）与 sb_endpoint-<tag>.json 标记；
+    服务端 inbound 的 listen/listen_port/证书一律不动，因此不重启服务。
+    分享一致性校验凭 endpoint 标记放行隧道端口（见 share.sh）。
+    """
+    tag = getattr(args, "name", None) or getattr(args, "tag", None)
+    if not tag or not TAG_RE.match(tag):
+        raise CliError(EXIT_USAGE, "set-endpoint 需要 --name <tag>")
+    server = (getattr(args, "server", None) or "").strip().lower()
+    sni = (getattr(args, "sni", None) or server).strip().lower()
+    port = int(getattr(args, "port", None) or 443)
+    if not _valid_domain(server):
+        raise CliError(EXIT_USAGE,
+                       f"--server 必须是域名形态（无 scheme/路径/端口，非 IP）: {server}")
+    if not _valid_domain(sni):
+        raise CliError(EXIT_USAGE, f"--sni 必须是域名形态: {sni}")
+    if not (1 <= port <= 65535):
+        raise CliError(EXIT_USAGE, f"非法端口: {port}")
+    n = find_node(env, tag)
+    if not n:
+        raise CliError(EXIT_NOT_FOUND, f"节点不存在: {tag}")
+    proto = n.get("proto") or n.get("type")
+    transport = ((n.get("inbound") or {}).get("transport") or {}).get("type")
+    if proto not in _TUNNEL_PROTOS or transport not in _TUNNEL_TRANSPORTS:
+        raise CliError(
+            EXIT_CONFLICT,
+            f"节点 {tag}（{proto}+{transport or 'tcp'}）不能进 Argo 隧道："
+            "隧道只转发 vless/vmess/trojan 的 ws/grpc/http/httpupgrade，"
+            "Reality/UDP/裸 TCP 请走直连",
+            {"unsupported": True, "tag": tag, "proto": proto,
+             "transport": transport})
+    client_file = env.out_dir / f"sb_client-{tag}.json"
+    if not client_file.is_file():
+        raise CliError(EXIT_NOT_FOUND,
+                       f"客户端产物不存在，无法改端点: {client_file}")
+    all_file = env.out_dir / "sb_client-all.json"
+    meta_file = env.out_dir / f"sb_meta-{tag}.json"
+    marker_file = env.out_dir / f"sb_endpoint-{tag}.json"
+    docs = {}
+    for f in (client_file, all_file, meta_file):
+        if f.is_file():
+            try:
+                docs[f] = read_json(f)
+            except Exception as e:
+                raise CliError(EXIT_FAIL, f"产物 JSON 解析失败 {f}: {e}")
+    client_obs = [o for o in (docs[client_file].get("outbounds") or [])
+                  if isinstance(o, dict) and o.get("tag") == tag]
+    if not client_obs:
+        raise CliError(EXIT_FAIL,
+                       f"客户端产物里没有 tag={tag} 的 outbound: {client_file}")
+    prev = {"server": client_obs[0].get("server"),
+            "port": client_obs[0].get("server_port"),
+            "sni": ((client_obs[0].get("tls") or {}).get("server_name"))}
+    follow = {v for v in (prev["server"], prev["sni"]) if v}
+    for ob in client_obs:
+        _endpoint_rewrite_outbound(ob, server, sni, port, follow)
+    changed = [client_file]
+    if all_file in docs:
+        hit = False
+        for ob in docs[all_file].get("outbounds") or []:
+            if isinstance(ob, dict) and ob.get("tag") == tag:
+                _endpoint_rewrite_outbound(ob, server, sni, port, follow)
+                hit = True
+        if hit:
+            changed.append(all_file)
+    endpoint = {"tag": tag, "server": server, "sni": sni, "port": port,
+                "via": "argo", "set_at": now_iso()}
+    if meta_file in docs and isinstance(docs[meta_file], dict):
+        docs[meta_file].update({"server": server, "port": port, "sni": sni,
+                                "endpoint": endpoint})
+        changed.append(meta_file)
+    backup = {f: (f.read_bytes() if f.is_file() else None)
+              for f in (*changed, marker_file)}
+    try:
+        for f in changed:
+            write_json(f, docs[f])
+        write_json(marker_file, endpoint)
+    except Exception as e:
+        for f, raw in backup.items():
+            if raw is None:
+                f.unlink(missing_ok=True)
+            else:
+                f.write_bytes(raw)
+        raise CliError(EXIT_FAIL, f"写端点产物失败，已回滚: {e}")
+    # 已发分享链接里是旧端点快照：走既有收口 regen-aggregate 刷新内容
+    # （token 不变）。刷新失败不回滚端点，但如实上报，绝不假装链接已更新。
+    refresh = {"status": "skipped"}
+    if os.environ.get("SB_SHARE_REFRESH", "1") != "0":
+        try:
+            script = _share_script(env, "share.sh", "SB_SHARE_SH")
+            p = subprocess.run(["bash", str(script), "regen-aggregate"],
+                               capture_output=True, text=True, timeout=120,
+                               env=_share_env(env))
+            refresh = {"status": "ok" if p.returncode == 0 else "failed",
+                       "exit_code": p.returncode}
+            if p.returncode != 0:
+                refresh["error"] = _clean_stderr(p.stderr)
+        except CliError as e:
+            refresh = {"status": "failed", "error": e.message}
+        except Exception as e:  # noqa: BLE001
+            refresh = {"status": "failed", "error": str(e)}
+    data = {"tag": tag, "proto": proto, "transport": transport,
+            "server": server, "sni": sni, "port": port, "previous": prev,
+            "client_file": str(client_file),
+            "endpoint_file": str(marker_file),
+            "files_changed": [str(f) for f in (*changed, marker_file)],
+            "server_config_changed": False, "restarted": False,
+            "share_refresh": refresh}
+    return Result(EXIT_OK, data,
+                  f"已把节点 {tag} 客户端端点改为 {server}:{port}（sni={sni}）；"
+                  "服务端监听未改、未重启")
 
 
 # ---------------------------------------------------------------- node add
@@ -1423,6 +1591,104 @@ def revoke_own_shares():
             "error": first_err}
 
 
+def _share_script(env, name, override_var):
+    """定位 conf/share.sh / share_client.py：显式覆盖 > sbcli 同目录 > 安装目录。"""
+    override = os.environ.get(override_var)
+    candidates = [Path(override)] if override else [
+        Path(__file__).resolve().parent / name,
+        env.root / "conf" / name,
+        env.root / "src" / "conf" / name,
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    raise CliError(EXIT_FAIL,
+                   f"找不到 {name}（试过: {', '.join(str(c) for c in candidates)}）；"
+                   f"可用 {override_var} 指定")
+
+
+def _share_env(env):
+    return {**os.environ, "SB_ROOT": str(env.root),
+            "SB_CONFIG_DIR": str(env.config_dir),
+            "SB_OUT_DIR": str(env.out_dir),
+            "SB_BACKUP_DIR": str(env.backup_dir),
+            "SB_BIN": str(env.bin), "SB_SERVICE": env.service}
+
+
+def _clean_stderr(text):
+    return re.sub(r"\x1b\[[0-9;]*m", "", text or "").strip()[-1000:]
+
+
+def cmd_share_create(env, args):
+    """JSON 包层：复用 conf/share.sh create/create-all（不重写分享逻辑）。
+
+    share.sh 的 stdout 只有分享 URL 一行（其余日志走 stderr），
+    这里解析 URL/token 并包进 sbcli 统一信封。ttl 单位与 share.sh
+    一致为小时（0=永久），max_uses 0=不限。
+    """
+    create_all = args.share_action == "create-all"
+    tag = "all" if create_all else (getattr(args, "tag", None) or "")
+    if not create_all and not TAG_RE.match(tag):
+        raise CliError(EXIT_USAGE, "share create 需要 <tag>")
+    max_uses = int(getattr(args, "max_uses", 1) or 0) \
+        if getattr(args, "max_uses", None) is not None else 1
+    ttl_hours = int(getattr(args, "ttl_hours", 24) or 0) \
+        if getattr(args, "ttl_hours", None) is not None else 24
+    if max_uses < 0 or ttl_hours < 0:
+        raise CliError(EXIT_USAGE, "--max-uses/--ttl-hours 必须是非负整数（0=不限/永久）")
+    script = _share_script(env, "share.sh", "SB_SHARE_SH")
+    argv = ["bash", str(script)] + (
+        ["create-all", str(max_uses), str(ttl_hours)] if create_all
+        else ["create", tag, str(max_uses), str(ttl_hours)])
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=180, env=_share_env(env))
+    except subprocess.TimeoutExpired:
+        raise CliError(EXIT_FAIL, "share.sh 创建分享超时（180s）")
+    m = re.search(r"https?://\S+/share/([0-9a-f]{32})\b", p.stdout or "")
+    if p.returncode != 0 or not m:
+        raise CliError(EXIT_FAIL,
+                       "创建分享失败: " + (_clean_stderr(p.stderr)
+                                           or (p.stdout or "").strip()[-500:]
+                                           or f"share.sh exit {p.returncode}"))
+    url = m.group(0)
+    data = {"tag": tag, "url": url, "token": m.group(1),
+            "max_uses": max_uses, "ttl_hours": ttl_hours,
+            "provider": SHARE_PROVIDER}
+    return Result(EXIT_OK, data, url)
+
+
+def cmd_share_list(env, args):
+    """JSON 包层：复用 conf/share_client.py list（provider=sing-box 隔离）。"""
+    client = _share_script(env, "share_client.py", "SB_SHARE_CLIENT")
+    argv = [sys.executable, str(client), "list"]
+    if getattr(args, "type", None):
+        argv += ["--type", args.type]
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=60, env=_share_env(env))
+    except subprocess.TimeoutExpired:
+        raise CliError(EXIT_FAIL, "share_client.py list 超时（60s）")
+    if p.returncode != 0:
+        raise CliError(EXIT_FAIL,
+                       "列分享失败: " + (_clean_stderr(p.stderr)
+                                         or (p.stdout or "").strip()[-500:]
+                                         or f"share_client exit {p.returncode}"))
+    try:
+        shares = json.loads(p.stdout or "[]")
+    except ValueError:
+        raise CliError(EXIT_FAIL, "share_client.py list 输出不是 JSON")
+    if not isinstance(shares, list):
+        raise CliError(EXIT_FAIL, "share_client.py list 输出不是数组")
+    data = {"shares": shares, "count": len(shares),
+            "provider": SHARE_PROVIDER}
+    lines = [f"{(r.get('meta') or {}).get('tag', '-')}  "
+             f"{str(r.get('token', ''))[:16]}…  "
+             f"uses={r.get('used_count', 0)}/{r.get('max_uses', 0) or '∞'}"
+             for r in shares if isinstance(r, dict)] or ["(无分享链接)"]
+    return Result(EXIT_OK, data, "\n".join(lines))
+
+
 def cmd_uninstall(env, args):
     if not getattr(args, "force", False):
         raise CliError(EXIT_USAGE, "uninstall 必须加 --force")
@@ -1497,6 +1763,7 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     sub.add_parser("status", help="服务/内核/节点总状态（服务未 active 退出 1）")
+    sub.add_parser("capabilities", help="机器接口能力表（含 share/set-endpoint）")
 
     p = sub.add_parser("service", help="systemd 服务管理")
     p.add_argument("action", choices=["status", "start", "stop", "restart"])
@@ -1546,6 +1813,29 @@ def build_parser():
     sp.add_argument("--disable-chrome-parrot", action="store_true",
                     help="hysteria2 客户端禁用 Chrome QUIC 指纹 parrot（1.14+）")
     sp.add_argument("--no-restart", action="store_true", help="写配置但不重启服务")
+    sp = nsub.add_parser("set-endpoint",
+                         help="改客户端端点到隧道域名（Argo attach；只改产物不改监听）")
+    sp.add_argument("tag", nargs="?", help="节点 tag（或用 --name）")
+    sp.add_argument("--name", help="节点 tag（Argo 契约参数名）")
+    sp.add_argument("--server", required=True, help="隧道域名")
+    sp.add_argument("--sni", help="SNI（缺省同 --server）")
+    sp.add_argument("--port", type=int, default=443, help="客户端端口（默认 443）")
+    add_yes_json(sp)
+
+    p = sub.add_parser("share", help="公共分享链接（包 conf/share.sh，JSON 输出）")
+    ssub = p.add_subparsers(dest="share_action", metavar="ACTION")
+    sp = ssub.add_parser("create", help="为单节点建分享链接")
+    sp.add_argument("tag")
+    sp.add_argument("--max-uses", type=int, default=1, help="0=不限（默认 1）")
+    sp.add_argument("--ttl-hours", type=int, default=24, help="小时，0=永久（默认 24）")
+    add_yes_json(sp)
+    sp = ssub.add_parser("create-all", help="全部节点一个分享链接")
+    sp.add_argument("--max-uses", type=int, default=1, help="0=不限（默认 1）")
+    sp.add_argument("--ttl-hours", type=int, default=24, help="小时，0=永久（默认 24）")
+    add_yes_json(sp)
+    sp = ssub.add_parser("list", help="列出 provider=sing-box 的分享")
+    sp.add_argument("--type", help="按 type 过滤（node/config）")
+    add_yes_json(sp)
 
     p = sub.add_parser("batch", help="批量生成")
     bsub = p.add_subparsers(dest="batch_action", metavar="ACTION")
@@ -1616,6 +1906,14 @@ def dispatch(env, args):
     cmd = args.command
     if cmd == "status":
         return cmd_status(env, args)
+    if cmd == "capabilities":
+        return cmd_capabilities(env, args)
+    if cmd == "share":
+        if args.share_action in ("create", "create-all"):
+            return cmd_share_create(env, args)
+        if args.share_action == "list":
+            return cmd_share_list(env, args)
+        raise CliError(EXIT_USAGE, "share 需要子命令 create|create-all|list")
     if cmd == "service":
         return cmd_service(env, args)
     if cmd == "node":
@@ -1627,7 +1925,9 @@ def dispatch(env, args):
             return cmd_node_del(env, args)
         if args.node_action == "add":
             return cmd_node_add(env, args)
-        raise CliError(EXIT_USAGE, "node 需要子命令 list|show|del|add")
+        if args.node_action == "set-endpoint":
+            return cmd_node_set_endpoint(env, args)
+        raise CliError(EXIT_USAGE, "node 需要子命令 list|show|del|add|set-endpoint")
     if cmd == "batch":
         if args.batch_action == "list":
             return cmd_batch_list(env, args)
