@@ -997,7 +997,7 @@ bash src/conf/share.sh create-all 8 1
 # 客户端机 (装过 sb-client 的机器): 跑门禁的 E 段
 bash tools/check_share_links.sh \
      --share-url http://<server>:9443/share/<token> \
-     --client-bin /opt/sb-client/core/sing-box
+     --client-bin /root/catmi/sing-box-client/core/sing-box
 ```
 
 断言四件事（缺一即 FAIL）：
@@ -1199,7 +1199,7 @@ rebuild with -tags with_gvisor
 对它是对的 —— 所以不去动 `regen_selector`，只在分发时调整。
 
 **为什么去掉 `experimental`**：`clash_api.external_ui` 是本机绝对路径
-（`/opt/sb-client/ui`），在别的设备上根本不存在，保留只会报错。
+（`/root/catmi/sing-box-client/ui`），在别的设备上根本不存在，保留只会报错。
 
 **刷新是实时的**：服务端每次请求都重新合并 `conf/` 下的配置片段，不读
 预生成的快照。所以在面板里加节点、删节点、更新订阅之后，别人下一次拉取

@@ -11,7 +11,13 @@ REPO="${SB_REPO_URL:-https://github.com/mi1314cat/sb-panel}"
 SB_REF="${SB_REF:-main}"
 SB_LOCAL_SRC="${SB_LOCAL_SRC:-}"
 SRV_ROOT="${SRV_ROOT:-/root/catmi/sing-box}"
-CLI_ROOT="${CLI_ROOT:-/opt/sb-client}"
+# 统一根 /root/catmi/sing-box-client。CLI_ROOT 显式覆盖保留; 仅默认根
+# (或显式 SB_CLIENT_MIGRATE_FROM) 才迁移旧 /opt/sb-client 并留软链兼容,
+# 隔离安装 (CLI_ROOT=/tmp/...) 绝不搬动/劫持现网旧目录与全局命令/unit。
+CLI_ROOT_EXPLICIT=0; [[ -n "${CLI_ROOT:-}" ]] && CLI_ROOT_EXPLICIT=1
+CLI_ROOT="${CLI_ROOT:-/root/catmi/sing-box-client}"
+OLD_CLI_ROOT="${SB_CLIENT_MIGRATE_FROM:-/opt/sb-client}"
+CLI_MIGRATED=0
 SRC_DIR="${SRC_DIR:-$SRV_ROOT/src-upstream}"
 RED='\033[31m'; GREEN='\033[32m'; YELLOW='\033[33m'; BLUE='\033[36m'; PLAIN='\033[0m'
 ARROW='->'
@@ -20,6 +26,54 @@ ok(){   printf "${GREEN}[OK]   %s${PLAIN}\n" "$*"; }
 warn(){ printf "${YELLOW}[WARN] %s${PLAIN}\n" "$*"; }
 err(){  printf "${RED}[ERROR] %s${PLAIN}\n" "$*" >&2; }
 die(){  err "$*"; printf "${RED}请根据上面的原因检查后重试。安装没有完成。${PLAIN}\n" >&2; exit 1; }
+
+# /root 默认 0700: 只给父目录加 o+x (711 穿透、不可列目录),
+# 客户端根本身 0700 (含节点凭据/clash 密钥/分发 token)。
+ensure_traverse(){
+    local d="$1"
+    while [[ "$d" == /root || "$d" == /root/* ]]; do
+        chmod o+x "$d" 2>/dev/null || true
+        [[ "$d" == /root ]] && break
+        d="$(dirname "$d")"
+    done
+}
+# 旧客户端目录 -> 新根: 整目录 mv + 旧处留软链。两边都有内容不自动合并。
+migrate_client_dir(){
+    local old="$OLD_CLI_ROOT" new="$CLI_ROOT"
+    [[ "$old" != "$new" ]] || return 0
+    if [[ "$CLI_ROOT_EXPLICIT" == 1 && -z "${SB_CLIENT_MIGRATE_FROM:-}" ]]; then
+        return 0
+    fi
+    if [[ -L "$old" ]]; then
+        [[ "$(readlink -f "$old" 2>/dev/null)" == "$(readlink -f "$new" 2>/dev/null)" ]] && return 0
+        warn "旧客户端路径 $old 是指向别处的软链, 未动它"; return 0
+    fi
+    if [[ -d "$old" ]]; then
+        if [[ -e "$new" && -n "$(ls -A "$new" 2>/dev/null)" ]]; then
+            warn "旧客户端 $old 与新 $new 同时存在且新目录非空, 不自动合并; 本次用 $new, 旧数据请人工核对"
+            return 0
+        fi
+        mkdir -p "$(dirname "$new")" || return 1
+        rmdir "$new" 2>/dev/null || true
+        ok "迁移旧客户端: $old -> $new (旧路径留软链兼容)"
+        mv "$old" "$new" || { err "迁移失败: $old -> $new"; return 1; }
+        ln -s "$new" "$old" 2>/dev/null || warn "旧路径软链创建失败: $old"
+        CLI_MIGRATED=1
+    elif [[ ! -e "$old" ]]; then
+        # 全新默认安装也留旧路径软链, 老脚本/文档里的 /opt/sb-client 继续可用
+        mkdir -p "$new" "$(dirname "$old")" 2>/dev/null || true
+        [[ -w "$(dirname "$old")" ]] && ln -s "$new" "$old" 2>/dev/null || true
+    fi
+    ensure_traverse "$(dirname "$new")"
+    return 0
+}
+# 全局命令软链只在默认根 (或显式 SB_CLIENT_LINK_BIN=1) 时更新;
+# 隔离根用 $CLI_ROOT/client.sh 直接跑, 不抢现网 /usr/local/bin/sb-client。
+link_client_bin(){
+    [[ "$CLI_ROOT_EXPLICIT" == 0 || -n "${SB_CLIENT_LINK_BIN:-}" ]] || return 0
+    mkdir -p /usr/local/bin 2>/dev/null || return 0
+    ln -sf "$CLI_ROOT/client.sh" /usr/local/bin/sb-client 2>/dev/null || warn "命令软链创建失败: /usr/local/bin/sb-client"
+}
 
 # 放行一个端口 (ufw / firewalld / iptables); install.sh 不依赖 lib.sh, 故自带一份
 open_port() {
@@ -216,7 +270,7 @@ fetch() {
 # 源码新鲜度校验: 新 install.sh 配旧源码缓存会静默装旧文件
 # (armbian 实测 sub_server.py 无 migrate_confdir)。校验不过强制重拉一次, 仍不过 die。
 verify_src() {
-    grep -q _dedupe_outbounds "$SRC_DIR/src/client/sub_server.py" 2>/dev/null
+    grep -q _dedupe_outbounds "$SRC_DIR/src/client/sub_server.py" 2>/dev/null && grep -q "sing-box-client" "$SRC_DIR/src/client/client.sh" 2>/dev/null
 }
 force_refetch() {
     warn "源码缓存过旧, 强制重新拉取"
@@ -488,13 +542,27 @@ EOF
 }
 
 do_client() {
+    migrate_client_dir || die "旧客户端目录迁移失败"
     # 已装机器: 只更新脚本, 绝不碰用户配置 (端口/监听/节点都是用户自己设的)
     local already=0
     [[ -f "$CLI_ROOT/conf/00-mixed.json" ]] && already=1
-    if (( already )); then info "更新客户端脚本"; else info "正在初始化 Sing-box 客户端..."; fi
-    mkdir -p "$CLI_ROOT"/{conf,core,nodes,share-state,ui} /usr/local/bin || die "目录创建失败"
-    cp -f "$SRC_DIR/src/client/client.sh" /usr/local/bin/sb-client || die "复制失败"
-    chmod +x /usr/local/bin/sb-client
+    if (( already )); then info "更新客户端脚本 ($CLI_ROOT)"; else info "正在初始化 Sing-box 客户端 ($CLI_ROOT)..."; fi
+    mkdir -p "$CLI_ROOT"/{conf,core,nodes,share-state,ui} || die "目录创建失败"
+    chmod 700 "$CLI_ROOT" "$CLI_ROOT/share-state" 2>/dev/null || true
+    cp -f "$SRC_DIR/src/client/client.sh" "$CLI_ROOT/client.sh" || die "复制失败"
+    cp -f "$SRC_DIR/VERSION" "$CLI_ROOT/VERSION" 2>/dev/null || true
+    chmod +x "$CLI_ROOT/client.sh"
+    cmp -s "$SRC_DIR/src/client/client.sh" "$CLI_ROOT/client.sh" || die "客户端脚本替换校验失败"
+    link_client_bin
+    # 迁移后把配置里写死的旧路径 (external_ui 等) 改指新根; 软链本可兜底,
+    # 但生成物应指向真实位置, 免得日后删软链就断。
+    if (( CLI_MIGRATED )) || [[ -L "$OLD_CLI_ROOT" ]]; then
+        local _f
+        for _f in "$CLI_ROOT"/conf/*.json; do
+            [[ -f "$_f" ]] || continue
+            grep -qF "$OLD_CLI_ROOT" "$_f" 2>/dev/null && sed -i "s|$OLD_CLI_ROOT|$CLI_ROOT|g" "$_f" 2>/dev/null || true
+        done
+    fi
     # 订阅格式转换器 (base64 / vless:// / mihomo YAML -> sing-box JSON)。
     # 与 client.sh 分开存: 它是给用户机器上的 python3 跑的, 塞进 sb-client
     # 会让那个文件凭空多几百行, 而且没法单独更新。
@@ -519,6 +587,18 @@ do_client() {
     fi
     # 更新文件不等于更新进程: 分发服务常驻内存跑旧代码, 必须重启,
     # 否则手机拉到的还是旧逻辑 (missing domain resolver 实测)。
+    # unit 仍指旧路径时先按新根重写 (软链可兜底, 但 unit 应指向真实位置);
+    # 只重写内容引用本客户端目录的 unit, 隔离安装不碰现网 unit。
+    if [[ "$CLI_ROOT_EXPLICIT" == 0 || -n "${SB_CLIENT_MIGRATE_FROM:-}" ]]; then
+        if [[ -f /etc/systemd/system/sb-client.service ]] \
+           && grep -qE "$OLD_CLI_ROOT|$CLI_ROOT" /etc/systemd/system/sb-client.service 2>/dev/null; then
+            CLIENT_ROOT="$CLI_ROOT" bash "$CLI_ROOT/client.sh" service >/dev/null 2>&1 || warn "sb-client unit 路径刷新失败"
+        fi
+        if [[ -f /etc/systemd/system/sb-client-sub.service ]] \
+           && grep -qE "$OLD_CLI_ROOT|$CLI_ROOT" /etc/systemd/system/sb-client-sub.service 2>/dev/null; then
+            CLIENT_ROOT="$CLI_ROOT" bash "$CLI_ROOT/client.sh" sub-service >/dev/null 2>&1 || warn "sb-client-sub unit 路径刷新失败"
+        fi
+    fi
     if command -v systemctl >/dev/null 2>&1 \
        && systemctl is-active -q sb-client-sub 2>/dev/null; then
         if systemctl restart sb-client-sub 2>/dev/null; then
@@ -538,13 +618,13 @@ do_client() {
     if [[ ! -x "$CLI_ROOT/core/sing-box" ]]; then
         info "正在安装 Sing-box 内核..."
         sb_pick_proxy
-        CLIENT_ROOT="$CLI_ROOT" bash /usr/local/bin/sb-client install >/dev/null 2>&1 || die "Sing-box 内核下载失败"
+        CLIENT_ROOT="$CLI_ROOT" bash "$CLI_ROOT/client.sh" install >/dev/null 2>&1 || die "Sing-box 内核下载失败"
         ok "Sing-box 核心 ($("$CLI_ROOT/core/sing-box" version 2>/dev/null | head -1))"
     fi
     if (( already )); then
         # 已有配置: 只做 systemd 服务补齐 + 配置校验, 不重新生成 00-mixed/01-clash
-        CLIENT_ROOT="$CLI_ROOT" bash /usr/local/bin/sb-client service >/dev/null 2>&1 || true
-        if CLIENT_ROOT="$CLI_ROOT" bash /usr/local/bin/sb-client check >/dev/null 2>&1; then
+        CLIENT_ROOT="$CLI_ROOT" bash "$CLI_ROOT/client.sh" service >/dev/null 2>&1 || true
+        if CLIENT_ROOT="$CLI_ROOT" bash "$CLI_ROOT/client.sh" check >/dev/null 2>&1; then
             ok "配置检查"
             # 更新+迁移后主服务也要重启: 只换脚本/改 conf, 运行中的
             # sing-box 仍是旧配置 (甚至在崩溃循环), 与分发服务同理。
@@ -562,13 +642,13 @@ do_client() {
             warn "配置检查未通过 (未做任何修改), 请运行客户端面板 12 查看详情"
         fi
     else
-        CLIENT_ROOT="$CLI_ROOT" bash /usr/local/bin/sb-client init >/dev/null 2>&1 || die "客户端初始化失败"
+        CLIENT_ROOT="$CLI_ROOT" bash "$CLI_ROOT/client.sh" init >/dev/null 2>&1 || die "客户端初始化失败"
         ok "基础配置 + 服务已就绪"
     fi
     if [[ -f "$CLI_ROOT/ui/index.html" ]]; then
         ok "Web UI 已存在 (如需更新请用面板: 客户端设置 → Web UI → 重新下载)"
     else
-        CLIENT_ROOT="$CLI_ROOT" bash /usr/local/bin/sb-client install-ui >/dev/null 2>&1 && ok "Web UI (metacubexd)" || warn "UI 下载失败, 可稍后 bash sb-client install-ui"
+        CLIENT_ROOT="$CLI_ROOT" bash "$CLI_ROOT/client.sh" install-ui >/dev/null 2>&1 && ok "Web UI (metacubexd)" || warn "UI 下载失败, 可稍后 bash sb-client install-ui"
     fi
     echo
     # 端口从实际配置读取, 不用硬编码 —— 用户可能已经改过端口/监听地址
@@ -591,7 +671,7 @@ do_client() {
         return 0
     fi
     read -r -p "按回车进入管理面板..." _
-    CLIENT_ROOT="$CLI_ROOT" bash /usr/local/bin/sb-client
+    CLIENT_ROOT="$CLI_ROOT" bash "$CLI_ROOT/client.sh"
 }
 
 # 已装机器重复运行: 不覆盖配置, 交给面板

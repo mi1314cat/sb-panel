@@ -12,6 +12,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/mi1314cat/sb-panel/main/instal
 
 非交互（其他项目调用）：`install.sh server|client`、`install.sh update`，或本地源 `--local <dir>`。
 
+布局（catmi 统一）：服务端 `/root/catmi/sing-box`、客户端 `/root/catmi/sing-box-client`（`client.sh` 在根内，`/usr/local/bin/sb-client` 软链指它；旧 `/opt/sb-client` 更新自动迁移+软链兼容，unit 仍在 `/etc/systemd/system`）。`SRV_ROOT`/`CLI_ROOT` 显式覆盖保留，隔离根不迁移现网旧目录、不抢全局命令/unit。
+
 ## 非交互调用约定
 
 - 正式契约入口 `sbcli`（`src/conf/sbcli.py`）：命令后添参数即可跑，无 TTY 不阻塞；`--json/--yes`。

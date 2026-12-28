@@ -17,7 +17,7 @@ bash src/sing-box.sh --json node add reality --port 21001 --server example.com
 `3` 校验或冲突（重名、端口占用、配置 check 失败）/ `4` 不存在 /
 `5` 批量部分成功。失败绝不返回 0。
 
-环境变量：`SB_ROOT`（默认 `/root/catmi/sing-box`）、`SB_CONFIG_DIR`、
+环境变量：`SB_ROOT`（默认 `/root/catmi/sing-box`）、客户端 `CLI_ROOT`/`CLIENT_ROOT`（默认 `/root/catmi/sing-box-client`，旧 `/opt/sb-client` 更新时自动迁移并留软链兼容）、`SB_CONFIG_DIR`、
 `SB_OUT_DIR`、`SB_BACKUP_DIR`、`SB_BIN`、`SB_SERVICE`。密钥不走 argv：
 WireGuard 私钥用 `--private-key-env VAR` 或 `--private-key-file`。
 

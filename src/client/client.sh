@@ -8,7 +8,7 @@
 # 导入: client.sh add <share-url | local.json>
 # CLI: bash client.sh {install|init|add|list|update|del|start|stop|restart|reload|status|info|check|install-ui|service|settings|switch|test|uninstall}
 #      bash client.sh {--help|--version|--json status|status --json}
-# 部署根目录默认 /opt/sb-client (可在 /etc/sb-client.env 覆盖)
+# 部署根目录默认 /root/catmi/sing-box-client (旧 /opt/sb-client 迁移后留软链兼容; 可在 /etc/sb-client.env 覆盖)
 # ==============================================================
 set -u
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -309,7 +309,21 @@ sb_pick_proxy() { # 让用户选下载通道; 默认直连。$1 = 用途说明(�
     return 0
 }
 
-CLIENT_ROOT="${CLIENT_ROOT:-/opt/sb-client}"
+# 根解析顺序: 显式 CLIENT_ROOT/env > 已安装目录跟随本目录 (隔离根自带
+# conf/share-state) > 新默认根; 新根不存在但旧 /opt/sb-client 有真实数据
+# (尚未跑一键迁移) 时先用旧根, 面板不至于打开一片空白。env 里写死的旧
+# 默认值在已迁移 (旧路径成软链/新根存在) 时归一到新根。
+if [[ "${CLIENT_ROOT:-}" == "/opt/sb-client" ]] \
+   && { [[ -L /opt/sb-client ]] || [[ -d /root/catmi/sing-box-client ]]; }; then
+    CLIENT_ROOT="/root/catmi/sing-box-client"
+fi
+if [[ -z "${CLIENT_ROOT:-}" && -d "$SELF_DIR/conf" && -d "$SELF_DIR/share-state" ]]; then
+    CLIENT_ROOT="$SELF_DIR"
+fi
+if [[ -z "${CLIENT_ROOT:-}" && ! -d /root/catmi/sing-box-client && -f /opt/sb-client/conf/00-mixed.json && ! -L /opt/sb-client ]]; then
+    CLIENT_ROOT="/opt/sb-client"
+fi
+CLIENT_ROOT="${CLIENT_ROOT:-/root/catmi/sing-box-client}"
 CLIENT_BIN="${CLIENT_BIN:-$CLIENT_ROOT/core/sing-box}"   # 客户端自己配置片段
 CLIENT_CONF="${CLIENT_CONF:-$CLIENT_ROOT/conf}"
 CLIENT_UI="${CLIENT_UI:-$CLIENT_ROOT/ui}"                # external_ui 目录
@@ -503,6 +517,16 @@ load_effective() {
 
 # ---------- systemd unit ----------
 have_systemd(){ [[ -d /run/systemd/system ]]; }
+# 全局 unit 只归默认根/旧根所有; 隔离根 (自定义 CLIENT_ROOT) 默认不写/
+# 不启停现网 sb-client unit, 改走 nohup/临时进程。SB_CLIENT_SYSTEMD=1 显式放行。
+sb_systemd_managed(){
+    have_systemd || return 1
+    [[ -n "${SB_CLIENT_SYSTEMD:-}" ]] && return 0
+    case "$CLIENT_ROOT" in
+        /root/catmi/sing-box-client|/opt/sb-client) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 unit_installed(){ [[ -f "/etc/systemd/system/$SB_UNIT_NAME.service" ]]; }
 active_unit() { # 实际承载本客户端的 unit 名
     if unit_installed; then echo "$SB_UNIT_NAME"; return 0; fi
@@ -511,6 +535,7 @@ active_unit() { # 实际承载本客户端的 unit 名
 }
 do_service_install() { # 生成常驻 systemd unit
     have_systemd || { print_warn "无 systemd, 启动时使用临时 unit (重启后失效)"; return 0; }
+    sb_systemd_managed || { print_warn "隔离根 $CLIENT_ROOT: 不写全局 sb-client unit (SB_CLIENT_SYSTEMD=1 可放行)"; return 0; }
     mkdir -p "$CLIENT_ROOT" || return 1
     cat > "/etc/systemd/system/$SB_UNIT_NAME.service" <<EOF
 [Unit]
@@ -693,6 +718,15 @@ do_uninstall() { # [--yes|--force] 免确认全删; 任何一步真失败都非�
     # 三个 unit 一起删: 主服务、临时 unit、配置分发 unit。
     # 以前只删前两个, 分发服务 sb-client-sub 会留下来继续发配置。
     for s in "$SB_UNIT_NAME" "$SB_UNIT_ADHOC" "$sub_unit"; do
+        # 只删内容引用本根 (或旧软链目标) 的 unit; 隔离卸载绝不删现网同名 unit
+        if [[ -f "/etc/systemd/system/$s.service" ]] \
+           && ! grep -qE "$CLIENT_ROOT|/opt/sb-client" "/etc/systemd/system/$s.service" 2>/dev/null \
+           && ! sb_systemd_managed; then
+            continue
+        fi
+        if [[ ! -f "/etc/systemd/system/$s.service" ]] && ! sb_systemd_managed; then
+            continue
+        fi
         if have_systemd; then
             if systemctl is-active --quiet "$s" 2>/dev/null; then
                 systemctl stop "$s" 2>/dev/null || { print_err "停止 $s 失败"; rc=1; }
@@ -707,7 +741,7 @@ do_uninstall() { # [--yes|--force] 免确认全删; 任何一步真失败都非�
             print_err "删除 /etc/systemd/system/$s.service 失败"; rc=1
         fi
     done
-    if have_systemd; then
+    if sb_systemd_managed; then
         systemctl daemon-reload 2>/dev/null \
             || { print_err "systemctl daemon-reload 失败"; rc=1; }
     fi
@@ -729,12 +763,24 @@ do_uninstall() { # [--yes|--force] 免确认全删; 任何一步真失败都非�
                 print_ok "已删除 $CLIENT_ROOT"
             fi
         fi
-        rm -f /usr/local/bin/sb-client /etc/sb-client.env 2>/dev/null
-        if [[ -e /usr/local/bin/sb-client || -e /etc/sb-client.env ]]; then
-            print_err "删除 /usr/local/bin/sb-client 或 /etc/sb-client.env 失败"; rc=1
-        else
-            print_ok "已删除 /usr/local/bin/sb-client 与 /etc/sb-client.env"
+        # 旧路径软链指向本根才删; 全局命令/env 只在默认根卸载时删,
+        # 隔离根卸载不碰现网命令与 env。
+        if [[ -L /opt/sb-client && "$(readlink -f /opt/sb-client 2>/dev/null)" == "$CLIENT_ROOT" ]]; then
+            rm -f /opt/sb-client 2>/dev/null || rc=1
         fi
+        case "$CLIENT_ROOT" in
+            /root/catmi/sing-box-client|/opt/sb-client)
+                rm -f /usr/local/bin/sb-client /etc/sb-client.env 2>/dev/null
+                if [[ -e /usr/local/bin/sb-client || -e /etc/sb-client.env ]]; then
+                    print_err "删除 /usr/local/bin/sb-client 或 /etc/sb-client.env 失败"; rc=1
+                else
+                    print_ok "已删除 /usr/local/bin/sb-client 与 /etc/sb-client.env"
+                fi ;;
+            *)
+                if [[ -L /usr/local/bin/sb-client && "$(readlink -f /usr/local/bin/sb-client 2>/dev/null)" == "$CLIENT_ROOT/client.sh" ]]; then
+                    rm -f /usr/local/bin/sb-client 2>/dev/null || rc=1
+                fi ;;
+        esac
     fi
     echo
     if (( rc != 0 )); then
@@ -1165,14 +1211,14 @@ apply_change() { # $1=说明 ; 0=成功 (配置已生效且服务验活)
 #   - 2080 是 mixed 入站, 走它的是代理流量, 不能混;
 #   - 端口独立, 换端口不影响客户端本身。
 
-SUB_TOKEN_FILE="${CLIENT_ROOT:-/opt/sb-client}/share-state/sub-token"
-SUB_STATE_DIR="${CLIENT_ROOT:-/opt/sb-client}/share-state"
+SUB_TOKEN_FILE="${CLIENT_ROOT:-/root/catmi/sing-box-client}/share-state/sub-token"
+SUB_STATE_DIR="${CLIENT_ROOT:-/root/catmi/sing-box-client}/share-state"
 
 # 生成订阅文件: 合并 conf/ 下所有片段, **去掉入站和 experimental**。
 # 去掉入站的理由: 别的设备要用 TUN 还是 SOCKS 入站、监听哪个端口, 是它
 # 自己的事; 把 2080 硬塞过去既可能端口冲突, 也可能把它本机代理暴露出去。
 # 去掉 experimental 的理由: clash_api 的 external_ui 是本机绝对路径
-# (/opt/sb-client/ui), 在别的设备上根本不存在。
+# (本机 ui 绝对路径), 在别的设备上根本不存在。
 gen_sub_config() { # 写一份快照, 仅供状态页显示节点数/DNS。
     # **不是服务的数据源** —— sub_server.py 每次请求都直接合并 $CLIENT_CONF,
     # 不读这个文件。这样才不会出现"节点早删了、快照还没刷新"。
@@ -1261,7 +1307,7 @@ SUB_UNIT="sb-client-sub"
 sub_unit_installed() { [[ -f "/etc/systemd/system/$SUB_UNIT.service" ]]; }
 
 sub_unit_write() { # 生成 unit 文件
-    have_systemd || return 1
+    sb_systemd_managed || return 1
     mkdir -p /etc/systemd/system "$SUB_STATE_DIR"
     cat > "/etc/systemd/system/$SUB_UNIT.service" <<EOF
 [Unit]
@@ -1287,6 +1333,9 @@ sub_start() {
     mkdir -p "$SUB_STATE_DIR"
     sub_token >/dev/null || return 1
     gen_sub_config || return 1
+    if ! sb_systemd_managed; then
+        sub_start_ephemeral; return $?
+    fi
     if ! sub_unit_installed; then
         sub_unit_write || {
             print_err "无 systemd, 无法常驻。改用临时进程 (面板退出后即失效)"
@@ -1295,6 +1344,7 @@ sub_start() {
         }
         print_ok "已安装 systemd 服务: $SUB_UNIT.service"
     fi
+    sub_unit_write >/dev/null 2>&1 || true  # 路径迁移后 unit 跟随新根
     systemctl enable -q "$SUB_UNIT" 2>/dev/null || true
     # 必须 restart 不能 start: 已在运行的旧进程把旧 sub_server.py
     # 常驻内存, 更新文件后点「启动」是空操作, 手机拉到的还是旧逻辑
@@ -1348,7 +1398,7 @@ sub_server_pid() { # 0=运行中(输出 PID) ; 1=未运行
 }
 
 sub_stop() {
-    if sub_unit_installed; then
+    if sb_systemd_managed && sub_unit_installed; then
         systemctl stop "$SUB_UNIT" 2>/dev/null
         systemctl disable -q "$SUB_UNIT" 2>/dev/null || true
         rm -f "$SUB_PID_FILE"
@@ -1463,7 +1513,7 @@ _sb_fetch_err() { # <状态码>
 # ---------- 配置保护: 最后一次可正常运行的配置 ----------
 # 用途: 导入/更新/应用失败时, 自动恢复到上一次通过校验并成功启动的配置,
 #       避免新订阅异常把原有正常服务搞坏。
-LAST_GOOD_DIR="${CLIENT_ROOT:-/opt/sb-client}/share-state/last-good"
+LAST_GOOD_DIR="${CLIENT_ROOT:-/root/catmi/sing-box-client}/share-state/last-good"
 
 save_last_good() { # 仅在当前配置通过校验时保存; 失败返回非零, 调用方不得继续变更
     # 已有内核+基础配置时, 当前配置必须先通过校验才配叫 last-good;
@@ -2567,7 +2617,8 @@ do_start(){
         return 1
     fi
     rm -f /tmp/.sbcheck.$$
-    if ! have_systemd; then
+    if ! sb_systemd_managed; then
+        # 无 systemd 或隔离根: 直接进程模式, 不碰全局 unit
         # 已在跑就先停掉再起, 保证新配置真正加载 (与 systemd 分支一致)
         local old; old="$(find_sb_pid || true)"
         if [[ -n "$old" ]]; then
@@ -2609,7 +2660,7 @@ do_start(){
     return 0
 }
 do_stop(){
-    if have_systemd; then
+    if sb_systemd_managed; then
         systemctl stop "$SB_UNIT_NAME" 2>/dev/null || true
         systemctl stop "$SB_UNIT_ADHOC" 2>/dev/null || true
     fi
@@ -2641,7 +2692,7 @@ do_reload(){
         return 1
     fi
     rm -f /tmp/.sbcheck.$$
-    if have_systemd && unit_installed && systemctl is-active --quiet "$SB_UNIT_NAME" 2>/dev/null; then
+    if sb_systemd_managed && unit_installed && systemctl is-active --quiet "$SB_UNIT_NAME" 2>/dev/null; then
         systemctl restart "$SB_UNIT_NAME" 2>/dev/null \
             || { print_err "重载 (restart) 失败"; return 1; }
         verify_service_alive || { print_err "重载后服务未验活"; return 1; }
@@ -3293,7 +3344,7 @@ case "$_cmd" in
             [[ -f "$f" && "$f" != *.meta.json ]] && basename "$f" .json | sed 's/^node-//'
         done
         exit 0 ;;
-    install|init|check|start|stop|restart|reload|service|settings|install-ui|info)
+    install|init|check|start|stop|restart|reload|service|sub-service|settings|install-ui|info)
         if (( $# != 0 )); then
             print_err "用法: client.sh $_cmd (无参数, 多余参数: $*)"
             usage >&2; exit 2
@@ -3307,6 +3358,7 @@ case "$_cmd" in
             restart) do_restart ;;
             reload) do_reload ;;
             service) do_service_install ;;
+            sub-service) sub_unit_write ;;
             settings) settings_menu ;;
             install-ui) download_ui ;;
             info) do_info ;;
