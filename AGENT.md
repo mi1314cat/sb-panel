@@ -1,0 +1,31 @@
+# AGENT.md — SB-Panel 接入指南（给 AI Agent / 其他项目）
+
+sing-box 管理项目：服务端节点管理 + 客户端配置生成，11 协议。详细文档：[docs/agent-guide](docs/agent-guide)、[docs/integration.md](docs/integration.md)。
+
+## 安装
+
+一条一键命令，进去选服务端/客户端：
+
+```bash
+bash <(curl -Ls https://github.com/mi1314cat/sb-panel/raw/refs/heads/main/install.sh)
+```
+
+非交互（其他项目调用）：`install.sh server|client`、`install.sh update`，或本地源 `--local <dir>`。
+
+## 非交互调用约定
+
+- 正式契约入口 `sbcli`（`src/conf/sbcli.py`）：命令后添参数即可跑，无 TTY 不阻塞；`--json/--yes`。
+- 退出码：0 成功、1 运行失败、2 用法/缺参、3 校验/冲突、4 不存在、5 批量部分成功。零假成功。
+- 节点细粒度参数覆盖 11 协议；写操作事务化：快照 → `sing-box check` → 重启验活 → 失败回滚；内核更新与脚本更新分离、哈希校验、失败回退上一版。
+- 一键全协议可勾选并标注暴露/风险，默认推荐集 reality+hysteria2+anytls+shadowsocks，不默认全开。
+- 字段随官方内核更新：生成配置以最新稳定内核校验为准，弃用字段不生成。
+
+## 分享联合
+
+调用公共 Share-Service（provider=`sing-box`）：分享链接后加 `/tun?platform=android|desktop` 得手机/电脑 TUN 配置；卸载默认吊销本 provider 的公共分享（`--keep-shares` 保留），不碰其他 provider。
+
+## 安全边界
+
+- 不做多用户/WARP/二维码订阅（有专门脚本与分享服务）。
+- 非交互默认不改 Nginx；CDN 插入须显式确认。
+- 改网络前武装回滚、保 SSH；仓库不含密钥与服务器信息。

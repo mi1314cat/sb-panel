@@ -43,9 +43,11 @@
 bash <(curl -Ls https://github.com/mi1314cat/sb-panel/raw/refs/heads/main/install.sh)
 ```
 
-执行后：获取项目 → 初始化 → 自动进入中文管理面板。面板首页显示服务状态 / 版本 / 节点数，
-按编号菜单操作。已装机器先显示状态再进面板（输入 `u` 可热更新）。
-也可显式：`install.sh server|client` 或 `install.sh update`。
+一条命令即可，执行后在里面选服务端/客户端：获取项目 → 初始化 → 自动进入中文管理面板。
+面板首页显示服务状态 / 版本 / 节点数，按编号菜单操作。已装机器先显示状态再进面板
+（输入 `u` 可热更新）。
+
+非交互（其他项目调用）：`install.sh server|client`、`install.sh update`，契约见 [AGENT.md](AGENT.md)。
 
 ---
 
