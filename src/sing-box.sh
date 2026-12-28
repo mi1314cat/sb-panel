@@ -6,6 +6,13 @@
 # ==============================================================
 export TERM=xterm
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+# 已安装目录（有内核或 config/）直接跑面板时，数据根就是本目录；
+# 否则 lib.sh 默认 /root/catmi/sing-box 会让自定义 SRV_ROOT 安装
+# 的节点写进默认目录、与 systemd unit 指向的配置脱节。
+if [[ -z "${SB_ROOT:-}" && ( -x "$SELF_DIR/sing-box" || -d "$SELF_DIR/config" ) ]]; then
+    SB_ROOT="$SELF_DIR"
+    export SB_ROOT
+fi
 SB_LIB="${SB_LIB:-$SELF_DIR/conf/lib.sh}"
 [[ -f "$SB_LIB" ]] && source "$SB_LIB"
 
