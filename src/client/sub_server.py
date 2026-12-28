@@ -343,6 +343,23 @@ def _ensure_default_outbound(merged):
     tagset = set(tags)
     final = route.get("final")
     if final in tagset:
+        # 手机/新设备导入没有本机 Web UI 的 selector 选择状态 (那存在
+        # cache 里, 不随配置分发), 只能用 default。default 若是某个
+        # 恰好死掉的节点/分组首节点, 明明有可用节点也全灭 (2026-12-28
+        # 手机实测: AUTO 测出 ccs-trojan01 494ms, 流量却走死掉的
+        # ds-hysteria201)。final selector 里有 urltest 成员时默认选它,
+        # 让新设备自动挑可用节点; 用户之后手动切换不受影响。
+        types = {o.get("tag"): o.get("type") for o in obs
+                 if isinstance(o, dict)}
+        for o in obs:
+            if isinstance(o, dict) and o.get("tag") == final \
+                    and o.get("type") == "selector":
+                members = o.get("outbounds") or []
+                auto = next((m for m in members
+                             if types.get(m) == "urltest"), None)
+                if auto:
+                    o["default"] = auto
+                break
         return final
     selectors = [o["tag"] for o in obs
                  if isinstance(o, dict) and o.get("type") == "selector" and o.get("tag")]

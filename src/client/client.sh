@@ -1029,7 +1029,7 @@ else:
 
 # AUTO (urltest) 必须进 PROXY selector 成为可选项: 以前 AUTO 只生成
 # 不挂到 PROXY 上, Web UI / switch 里根本选不到它, 自动测速形同虚设。
-# default 仍是第一个分组/节点, 不改变既有默认行为。
+# default 选 AUTO: 新设备导入没有本机选择状态, 默认落死节点会全灭。
 if tags and "AUTO" not in proxy_items:
     proxy_items=list(proxy_items)+["AUTO"]
 
@@ -1052,7 +1052,7 @@ if not tags:
         cfg["route"]["default_domain_resolver"]={"server":"doh-main"}
 else:
     cfg={"outbounds":obs+gsel+[
-       {"type":"selector","tag":"PROXY","outbounds":proxy_items,"default":proxy_items[0]},
+       {"type":"selector","tag":"PROXY","outbounds":proxy_items,"default":"AUTO" if "AUTO" in proxy_items else proxy_items[0]},
        {"type":"urltest","tag":"AUTO","outbounds":auto_items,"url":"https://www.gstatic.com/generate_204","interval":"3m"}],
        # route 只写 final —— rules 全部由 02-dns.json 提供。
        # sing-box -C 合并时同名字段后者覆盖前者, 这里若也写 rules,

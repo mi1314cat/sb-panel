@@ -285,3 +285,27 @@ class KernelCheckTest(unittest.TestCase):
                               ("ok", "fail", "unavailable"))
             finally:
                 del os.environ["SB_KERNEL_BIN"]
+
+
+class SelectorDefaultAutoTest(unittest.TestCase):
+    def test_phone_import_defaults_to_auto_not_dead_first_node(self):
+        # 手机实测: AUTO 有可用节点, default 却落死节点导致全灭
+        frag = {"90-outbounds.json": {
+            "outbounds": [dict(DOMAIN_NODE),
+                          {"type": "hysteria2", "tag": "dead",
+                           "server": "192.0.2.1", "server_port": 443,
+                           "password": "x",
+                           "tls": {"enabled": True, "insecure": True}},
+                          {"type": "selector", "tag": "PROXY",
+                           "outbounds": ["dead", "cdn", "AUTO"],
+                           "default": "dead"},
+                          {"type": "urltest", "tag": "AUTO",
+                           "outbounds": ["dead", "cdn"],
+                           "url": "https://www.gstatic.com/generate_204",
+                           "interval": "3m"}],
+            "route": {"final": "PROXY", "rules": []}}}
+        frag.update({"02-dns.json": DNS2})
+        cfg = load(frag)
+        by = {o["tag"]: o for o in cfg["outbounds"]}
+        self.assertEqual(by["PROXY"]["default"], "AUTO")
+        self.assertNotIn("override_android_vpn", cfg["route"])
