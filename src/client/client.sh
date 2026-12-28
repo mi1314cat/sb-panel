@@ -1134,6 +1134,12 @@ SUB_STATE_DIR="${CLIENT_ROOT:-/opt/sb-client}/share-state"
 gen_sub_config() { # 写一份快照, 仅供状态页显示节点数/DNS。
     # **不是服务的数据源** —— sub_server.py 每次请求都直接合并 $CLIENT_CONF,
     # 不读这个文件。这样才不会出现"节点早删了、快照还没刷新"。
+    # 生成前先迁移旧 conf: 把 default_domain_resolver 持久化回片段
+    # (旧 conf 更新后 regen 未跑时 route 里一直没有, 快照也跟着没有)。
+    if [[ -f "$SUB_SERVER" ]]; then
+        python3 "$SUB_SERVER" --migrate --config-dir "$CLIENT_CONF" \
+            --sub-json "$SUB_STATE_DIR/sub.json" >/dev/null 2>&1 || true
+    fi
     python3 - "$CLIENT_CONF" "$SUB_STATE_DIR/sub.json" <<'PYSUB'
 import json, glob, os, sys
 confdir, out = sys.argv[1], sys.argv[2]

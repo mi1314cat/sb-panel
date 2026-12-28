@@ -443,8 +443,17 @@ do_client() {
     # 配置分发服务: 让局域网其他设备通过 URL 拉取本客户端的完整配置。
     # 缺了它菜单 19 会起不来 —— 单独抽成文件而不是塞进 client.sh, 就是
     # 为了它只有几十行、但需要能单独读单独改。
-    cp -f "$SRC_DIR/src/client/sub_server.py" "$CLI_ROOT/share-state/sub_server.py" 2>/dev/null || true
+    cp -f "$SRC_DIR/src/client/sub_server.py" "$CLI_ROOT/share-state/sub_server.py" || die "分发服务复制失败"
     chmod +x "$CLI_ROOT/share-state/sub_server.py" 2>/dev/null || true
+    # 更新即迁移旧 conf/sub.json 补 default_domain_resolver 并校验;
+    # 只换文件不迁移, 旧 route 片段与快照里 resolver 一直是空的。
+    if python3 "$CLI_ROOT/share-state/sub_server.py" --migrate \
+        --config-dir "$CLI_ROOT/conf" \
+        --sub-json "$CLI_ROOT/share-state/sub.json" 2>/dev/null; then
+        ok "旧配置迁移 (domain resolver)"
+    else
+        warn "旧配置迁移未完成, 请手动: python3 $CLI_ROOT/share-state/sub_server.py --migrate --config-dir $CLI_ROOT/conf"
+    fi
     # 更新文件不等于更新进程: 分发服务常驻内存跑旧代码, 必须重启,
     # 否则手机拉到的还是旧逻辑 (missing domain resolver 实测)。
     if command -v systemctl >/dev/null 2>&1 \

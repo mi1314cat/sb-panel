@@ -243,6 +243,98 @@ def _ensure_domain_resolver(merged):
     return resolver
 
 
+def migrate_confdir(confdir, sub_json=None):
+    """启动/更新时迁移旧 conf: 把 resolver 持久化回片段并重写 sub.json。
+
+    分发本身每次请求合并 conf 并兜底 resolver, 但旧机器上 conf 片段
+    (90-outbounds.json 的 route) 与快照 sub.json 里一直没有 resolver:
+    更新只换文件、regen 未跑时, 本机内核与任何直接读 sub.json 的路径
+    仍是坏配置, 用户看到的诊断也一直是 resolver=None, 无从判断修没修。
+    这里把兜底结果写回: route 写回最后一个含 route 的片段, dns 写回
+    最后一个含 dns 的片段 (没有则并入 route 片段), 出站悬空
+    domain_resolver 的修正写回出站片段; sub.json 快照同步重写。
+    只写有变化的文件, 原子替换, 首次改动留 .bak-migrate 备份。
+    无片段/无出站 (全新安装) 时 no-op 成功。返回 resolver tag 或 None。
+    """
+    frags = []
+    for fn in sorted(os.listdir(confdir)):
+        if not fn.endswith(".json"):
+            continue
+        fp = os.path.join(confdir, fn)
+        if not os.path.isfile(fp):
+            continue
+        with open(fp) as fh:
+            frag = json.load(fh)
+        if not isinstance(frag, dict):
+            raise ValueError("bad config fragment %s" % fn)
+        frags.append([fp, frag, json.dumps(frag, sort_keys=True)])
+    if not frags:
+        return None
+    merged = {}
+    for _, frag, _ in frags:
+        merged.update(frag)
+    if not merged.get("outbounds"):
+        return None
+    # 深拷贝再兜底, 避免 merged 与片段共享对象导致变化检测失真
+    merged = json.loads(json.dumps(merged))
+    resolver = _ensure_domain_resolver(merged)
+    tags = [x.get("tag") for x in merged["dns"]["servers"]]
+    if resolver not in tags:
+        raise ValueError("resolver %r not in dns servers" % resolver)
+
+    def last_with(key):
+        hit = None
+        for item in frags:
+            if key in item[1]:
+                hit = item
+        return hit
+
+    route_item = last_with("route") or last_with("outbounds")
+    dns_item = last_with("dns") or route_item
+    out_item = last_with("outbounds")
+    if route_item is not None:
+        route_item[1]["route"] = merged["route"]
+    if dns_item is not None:
+        dns_item[1]["dns"] = merged["dns"]
+    if out_item is not None and isinstance(merged.get("outbounds"), list):
+        fixed = {o.get("tag"): o.get("domain_resolver")
+                 for o in merged["outbounds"] if isinstance(o, dict)}
+        for o in out_item[1].get("outbounds") or []:
+            if isinstance(o, dict) and o.get("tag") in fixed \
+                    and "domain_resolver" in o:
+                o["domain_resolver"] = fixed[o["tag"]]
+    for fp, frag, before in frags:
+        if json.dumps(frag, sort_keys=True) == before:
+            continue
+        bak = fp + ".bak-migrate"
+        if not os.path.exists(bak):
+            with open(fp, "rb") as fh:
+                data = fh.read()
+            with open(bak, "wb") as fh:
+                fh.write(data)
+        tmp = fp + ".tmp-migrate"
+        with open(tmp, "w") as fh:
+            json.dump(frag, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(tmp, fp)
+    if sub_json is None:
+        cand = os.path.join(os.path.dirname(os.path.abspath(confdir)),
+                            "share-state", "sub.json")
+        sub_json = cand if os.path.exists(cand) else None
+    if sub_json:
+        snap = {k: v for k, v in merged.items()
+                if k not in ("inbounds", "experimental")}
+        os.makedirs(os.path.dirname(os.path.abspath(sub_json)),
+                    exist_ok=True)
+        tmp = sub_json + ".tmp-migrate"
+        with open(tmp, "w") as fh:
+            json.dump(snap, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(tmp, sub_json)
+    return resolver
+
+
+
 def load_config(confdir, with_tun=False, platform="desktop"):
     """实时合并 conf/ 下的所有片段。
 
@@ -588,13 +680,36 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=9293)
-    ap.add_argument("--token-file", required=True)
+    ap.add_argument("--token-file", required=False, default="")
     ap.add_argument("--config-dir", required=True)
     ap.add_argument("--platform", choices=("android", "desktop"),
                     default="desktop",
                     help="TUN 模板平台 (默认 desktop: 不写 "
                          "override_android_vpn; android 才写)")
+    ap.add_argument("--migrate", action="store_true",
+                    help="只迁移旧 conf/sub.json 补 resolver 后退出")
+    ap.add_argument("--sub-json", default=None,
+                    help="迁移时同步重写的 sub.json 快照路径")
     args = ap.parse_args()
+    if args.migrate:
+        try:
+            tag = migrate_confdir(args.config_dir, args.sub_json)
+        except Exception as e:
+            sys.stderr.write("迁移失败: %s\n" % e)
+            return 1
+        sys.stderr.write("迁移完成: default_domain_resolver=%s\n"
+                         % (tag or "无配置, 跳过"))
+        return 0
+    if not args.token_file:
+        sys.stderr.write("--token-file 必填\n")
+        return 2
+    # 启动即迁移: 只重启服务 (没跑更新/regen) 的旧机器也要自愈
+    try:
+        tag = migrate_confdir(args.config_dir, args.sub_json)
+        if tag:
+            sys.stderr.write("启动迁移: default_domain_resolver=%s\n" % tag)
+    except Exception as e:
+        sys.stderr.write("启动迁移失败 (继续启动, 拉取时仍兜底): %s\n" % e)
 
     Handler.token_path = args.token_file
     Handler.conf_dir = args.config_dir

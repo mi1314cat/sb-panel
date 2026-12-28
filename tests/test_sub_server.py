@@ -91,3 +91,49 @@ class DomainResolverTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MigrateTest(unittest.TestCase):
+    def test_migrate_old_conf_and_sub_json(self):
+        # 用户实机场景: sub.json route resolver=None + 域名节点 + 双 DNS,
+        # 更新重启后仍报错。迁移须持久化回片段并重写快照, 且幂等。
+        with tempfile.TemporaryDirectory() as root:
+            conf = os.path.join(root, "conf")
+            state = os.path.join(root, "share-state")
+            os.makedirs(conf); os.makedirs(state)
+            frags = {"02-dns.json": DNS2, **out_frag()}
+            for name, obj in frags.items():
+                with open(os.path.join(conf, name), "w") as fh:
+                    json.dump(obj, fh)
+            snap = os.path.join(state, "sub.json")
+            with open(snap, "w") as fh:
+                json.dump({"outbounds": [DOMAIN_NODE],
+                           "route": {"final": "PROXY"}}, fh)
+            self.assertEqual(ss.migrate_confdir(conf), "doh-main")
+            route_frag = json.load(open(os.path.join(
+                conf, "90-outbounds.json")))
+            self.assertEqual(
+                route_frag["route"]["default_domain_resolver"],
+                {"server": "doh-main"})
+            self.assertTrue(os.path.exists(os.path.join(
+                conf, "90-outbounds.json.bak-migrate")))
+            snap_cfg = json.load(open(snap))
+            self.assertEqual(
+                snap_cfg["route"]["default_domain_resolver"],
+                {"server": "doh-main"})
+            # 安卓拉取路径
+            cfg = json.loads(ss.load_config(conf, with_tun=True,
+                                            platform="android"))
+            self.assertEqual(cfg["route"]["default_domain_resolver"],
+                             {"server": "doh-main"})
+            self.assertTrue(cfg["route"]["override_android_vpn"])
+            # 幂等: 第二次不再改片段
+            before = open(os.path.join(conf, "90-outbounds.json")).read()
+            self.assertEqual(ss.migrate_confdir(conf), "doh-main")
+            self.assertEqual(
+                open(os.path.join(conf, "90-outbounds.json")).read(),
+                before)
+
+    def test_migrate_empty_conf_noop(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(ss.migrate_confdir(d))
