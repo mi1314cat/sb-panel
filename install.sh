@@ -1,7 +1,7 @@
 #!/bin/bash
 # ==============================================================
 # install.sh — SB-Panel 一键入口
-#   bash <(curl -Ls https://github.com/mi1314cat/sb-panel/raw/refs/heads/main/install.sh)
+#   bash <(curl -Ls https://raw.githubusercontent.com/mi1314cat/sb-panel/main/install.sh)
 # 职责: 获取项目 → 初始化 → 立即进入 sing-box.sh 管理面板
 #       (所有交互/错误处理都在面板里, 本脚本只做"取码 + 环境 + 交接")
 # 交互风格自 mi1314cat/xary-core xray-panel.sh (颜色/回车返回/编号菜单)

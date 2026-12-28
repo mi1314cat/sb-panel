@@ -18,7 +18,7 @@ run_module() { # run_module <module.sh-name> [args...]
     local mod="$1"; shift || true
     ensure_conf_dir
     if [[ ! -f "$SELF_DIR/conf/$mod" ]]; then
-        bash <(curl -Ls "https://github.com/mi1314cat/sb-panel/raw/refs/heads/main/conf/$mod") "$@"
+        bash <(curl -Ls "https://raw.githubusercontent.com/mi1314cat/sb-panel/main/conf/$mod") "$@"
         return $?
     fi
     bash "$SELF_DIR/conf/$mod" "$@"

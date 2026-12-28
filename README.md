@@ -40,7 +40,7 @@
 ## 一键安装
 
 ```bash
-bash <(curl -Ls https://github.com/mi1314cat/sb-panel/raw/refs/heads/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/mi1314cat/sb-panel/main/install.sh)
 ```
 
 一条命令即可，执行后在里面选服务端/客户端：获取项目 → 初始化 → 自动进入中文管理面板。

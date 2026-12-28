@@ -7,7 +7,7 @@ sing-box 管理项目：服务端节点管理 + 客户端配置生成，11 协�
 一条一键命令，进去选服务端/客户端：
 
 ```bash
-bash <(curl -Ls https://github.com/mi1314cat/sb-panel/raw/refs/heads/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/mi1314cat/sb-panel/main/install.sh)
 ```
 
 非交互（其他项目调用）：`install.sh server|client`、`install.sh update`，或本地源 `--local <dir>`。
