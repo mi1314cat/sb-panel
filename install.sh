@@ -7,11 +7,14 @@
 # 交互风格自 mi1314cat/xary-core xray-panel.sh (颜色/回车返回/编号菜单)
 # ==============================================================
 set -u
-REPO="https://github.com/mi1314cat/sb-panel"
+REPO="${SB_REPO_URL:-https://github.com/mi1314cat/sb-panel}"
+SB_REF="${SB_REF:-main}"
+SB_LOCAL_SRC="${SB_LOCAL_SRC:-}"
 SRV_ROOT="${SRV_ROOT:-/root/catmi/sing-box}"
 CLI_ROOT="${CLI_ROOT:-/opt/sb-client}"
 SRC_DIR="${SRC_DIR:-$SRV_ROOT/src-upstream}"
 RED='\033[31m'; GREEN='\033[32m'; YELLOW='\033[33m'; BLUE='\033[36m'; PLAIN='\033[0m'
+ARROW='->'
 info(){ printf "${BLUE}[INFO] %s${PLAIN}\n" "$*"; }
 ok(){   printf "${GREEN}[OK]   %s${PLAIN}\n" "$*"; }
 warn(){ printf "${YELLOW}[WARN] %s${PLAIN}\n" "$*"; }
@@ -38,6 +41,29 @@ open_port() {
         return 1   # 没有防火墙工具: 不算失败, 但也无法保证对外
     fi
     return 0
+}
+
+# 关闭一个端口 (open_port 的逆操作); 只删自己放行的规则, 并从 .fw-ports 注销
+close_port() {
+    local port="$1" rc=0
+    if [[ -n "${SRV_ROOT:-}" && -f "$SRV_ROOT/.fw-ports" ]]; then
+        grep -vxF "$port" "$SRV_ROOT/.fw-ports" > "$SRV_ROOT/.fw-ports.tmp" 2>/dev/null \
+            && mv "$SRV_ROOT/.fw-ports.tmp" "$SRV_ROOT/.fw-ports" 2>/dev/null \
+            || rm -f "$SRV_ROOT/.fw-ports.tmp" 2>/dev/null
+    fi
+    if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw delete allow "$port/tcp" >/dev/null 2>&1 || rc=1
+    elif command -v firewall-cmd >/dev/null && firewall-cmd --state 2>/dev/null | grep -q running; then
+        firewall-cmd --zone=public --remove-port="$port/tcp" --permanent >/dev/null 2>&1 || rc=1
+        firewall-cmd --reload >/dev/null 2>&1
+    elif command -v iptables >/dev/null; then
+        while iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; do
+            iptables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || { rc=1; break; }
+        done
+    else
+        rc=1
+    fi
+    return $rc
 }
 
 
@@ -122,9 +148,19 @@ deps_check() {
 
 # 静默拉取源码; 失败保留简短真实错误; 返回 10 = "已最新"
 fetch() {
+    if [[ -n "$SB_LOCAL_SRC" ]]; then
+        # 本地源开关: SB_LOCAL_SRC=/path/to/repo 或 install.sh --local /path
+        # 离线/测试/未推送版本用本地源码, 不碰 GitHub。
+        [[ -f "$SB_LOCAL_SRC/src/conf/lib.sh" && -f "$SB_LOCAL_SRC/src/sing-box.sh" ]]             || die "本地源无效 (缺 src/conf/lib.sh): $SB_LOCAL_SRC"
+        info "使用本地源: $SB_LOCAL_SRC"
+        mkdir -p "$SRC_DIR" || die "目录创建失败: $SRC_DIR"
+        cp -rf "$SB_LOCAL_SRC/src" "$SB_LOCAL_SRC/install.sh" "$SB_LOCAL_SRC/panel.sh" "$SB_LOCAL_SRC/VERSION" "$SRC_DIR/" 2>/dev/null             || die "本地源复制失败"
+        ok "Sing-box 管理脚本 (本地源)"
+        return 0
+    fi
     if [[ -d "$SRC_DIR/.git" ]]; then
         info "更新管理脚本"
-        if git -C "$SRC_DIR" fetch -q origin main 2>/dev/null; then
+        if git -C "$SRC_DIR" fetch -q origin "$SB_REF" 2>/dev/null; then
             if [[ "$(git -C "$SRC_DIR" rev-parse HEAD)" == "$(git -C "$SRC_DIR" rev-parse FETCH_HEAD)" ]]; then
                 ok "当前已是最新版本"; return 10
             fi
@@ -136,8 +172,8 @@ fetch() {
         fi
     else
         info "获取 Sing-box 管理脚本"
-        git clone -q --depth 1 "$REPO" "$SRC_DIR" 2>/dev/null || {
-            curl -fsSL --max-time 120 "https://github.com/mi1314cat/sb-panel/archive/refs/heads/main.tar.gz" -o /tmp/sbpanel.tar.gz 2>/dev/null \
+        git clone -q --depth 1 --branch "$SB_REF" "$REPO" "$SRC_DIR" 2>/dev/null || {
+            curl -fsSL --max-time 120 "$REPO/archive/refs/heads/$SB_REF.tar.gz" -o /tmp/sbpanel.tar.gz 2>/dev/null \
                 && mkdir -p "$SRC_DIR" \
                 && tar -xzf /tmp/sbpanel.tar.gz -C "$SRC_DIR" --strip-components=1 2>/dev/null \
                 || die "无法从 GitHub 获取脚本 (请检查网络连接后重试)"
@@ -184,6 +220,7 @@ rsync_files() {
 #   状态码: 0=已更新  10=已是最新  2=取不到(网络/仓库)  3=取到了但落地失败
 #
 fetch_soft() {
+    [[ -n "$SB_LOCAL_SRC" ]] && return 10   # 本地源模式不自动更新
     local cur new
     # ---- 版本探针 (VERSION 文件, 内容哈希) ----
     # 老用户 (tarball/无 .git) 以前每次都整包重下, 而且没有"是不是最新"的判据。
@@ -191,13 +228,13 @@ fetch_soft() {
     local v_cur v_rem
     v_cur=$(cat "$SRV_ROOT/VERSION" 2>/dev/null | tr -d '[:space:]')
     if [[ -n "$v_cur" ]]; then
-        v_rem=$(curl -fsSL --max-time 8 "$REPO/raw/refs/heads/main/VERSION" 2>/dev/null | tr -d '[:space:]')
+        v_rem=$(curl -fsSL --max-time 8 "$REPO/raw/refs/heads/$SB_REF/VERSION" 2>/dev/null | tr -d '[:space:]')
         if [[ -n "$v_rem" && "$v_cur" == "$v_rem" ]]; then
             return 10
         fi
     fi
     if [[ -d "$SRC_DIR/.git" ]]; then
-        git -C "$SRC_DIR" fetch -q --depth 1 origin main 2>/dev/null || return 2
+        git -C "$SRC_DIR" fetch -q --depth 1 origin "$SB_REF" 2>/dev/null || return 2
         cur=$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null)
         new=$(git -C "$SRC_DIR" rev-parse FETCH_HEAD 2>/dev/null)
         [[ -z "$cur" || -z "$new" ]] && return 2
@@ -206,8 +243,8 @@ fetch_soft() {
         return 0
     fi
     # 没有源码缓存 (tarball 装的老用户): 重新取一份
-    git clone -q --depth 1 "$REPO" "$SRC_DIR" 2>/dev/null \
-      || { curl -fsSL --max-time 90 "$REPO/archive/refs/heads/main.tar.gz" -o /tmp/sbpanel.tar.gz 2>/dev/null \
+    git clone -q --depth 1 --branch "$SB_REF" "$REPO" "$SRC_DIR" 2>/dev/null \
+      || { curl -fsSL --max-time 90 "$REPO/archive/refs/heads/$SB_REF.tar.gz" -o /tmp/sbpanel.tar.gz 2>/dev/null \
            && mkdir -p "$SRC_DIR" \
            && tar -xzf /tmp/sbpanel.tar.gz -C "$SRC_DIR" --strip-components=1 2>/dev/null; } \
       || return 2
@@ -481,15 +518,20 @@ existing() {
 # 用法: install.sh [server|client|1|2|0] [--noninteractive]
 #       SB_NONINTERACTIVE=1 install.sh server   (装完退出 0, 不进面板)
 MODE=""
+_prev=""
 for _arg in "$@"; do
+    if [[ "$_prev" == "--local" ]]; then SB_LOCAL_SRC="$_arg"; _prev=""; continue; fi
     case "$_arg" in
         --noninteractive) SB_NONINTERACTIVE=1 ;;
+        --local) _prev="--local" ;;
         server|client|1|2|0)
             if [[ -n "$MODE" ]]; then err "参数冲突: $MODE 与 $_arg"; exit 2; fi
             MODE="$_arg" ;;
-        *) err "未知参数: $_arg (用法: install.sh [server|client] [--noninteractive])"; exit 2 ;;
+        *) err "未知参数: $_arg (用法: install.sh [server|client] [--noninteractive] [--local <dir>])"; exit 2 ;;
     esac
 done
+[[ -n "$_prev" ]] && { err "--local 缺少目录参数"; exit 2; }
+export SB_LOCAL_SRC
 export SB_NONINTERACTIVE="${SB_NONINTERACTIVE:-}"
 [[ "$MODE" == "0" ]] && exit 0
 
