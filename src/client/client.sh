@@ -1229,7 +1229,10 @@ sub_start() {
         print_ok "已安装 systemd 服务: $SUB_UNIT.service"
     fi
     systemctl enable -q "$SUB_UNIT" 2>/dev/null || true
-    if systemctl start "$SUB_UNIT" 2>/dev/null; then
+    # 必须 restart 不能 start: 已在运行的旧进程把旧 sub_server.py
+    # 常驻内存, 更新文件后点「启动」是空操作, 手机拉到的还是旧逻辑
+    # (2026-12-28 用户更新后仍报 missing domain resolver 即此)。
+    if systemctl restart "$SUB_UNIT" 2>/dev/null; then
         sleep 1
         if systemctl is-active -q "$SUB_UNIT"; then
             print_ok "配置分发服务已启动 (端口 $SUB_PORT, 开机自启)"
@@ -1240,7 +1243,7 @@ sub_start() {
             | sed 's/^/    /' >&2
         return 1
     fi
-    print_err "systemctl start 失败"
+    print_err "systemctl restart 失败"
     return 1
 }
 

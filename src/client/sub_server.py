@@ -192,8 +192,7 @@ def _ensure_domain_resolver(merged):
     if not isinstance(dns, dict) or not dns.get("servers"):
         merged["dns"] = {"servers": [dict(_BOOTSTRAP_DNS)],
                          "final": "dns-direct"}
-        route["default_domain_resolver"] = {"server": "dns-direct"}
-        return "dns-direct"
+        dns = merged["dns"]
     servers = dns["servers"]
     if not isinstance(servers, list) \
             or not all(isinstance(x, dict) for x in servers):
@@ -223,6 +222,24 @@ def _ensure_domain_resolver(merged):
     for x in servers:
         if x.get("tag") == resolver:
             x.pop("detour", None)  # 引导解析必须直连
+    # 出站/endpoint/DNS 上游自带的 domain_resolver 若悬空或为空,
+    # route 兜底也救不了 (内核优先看它自己的), 一并修到引导 resolver。
+    # 2026-12-28 用户更新后仍报 missing domain resolver 的排查项之一。
+    def _fix_dr(obj):
+        if not isinstance(obj, dict) or "domain_resolver" not in obj:
+            return
+        dr = obj["domain_resolver"]
+        tag = dr.get("server") if isinstance(dr, dict) else dr
+        if tag not in srv_tags:
+            obj["domain_resolver"] = {"server": resolver}
+    for o in merged.get("outbounds") or []:
+        _fix_dr(o)
+    for e in merged.get("endpoints") or []:
+        _fix_dr(e)
+        for p in (e.get("peers") or []) if isinstance(e, dict) else []:
+            _fix_dr(p)
+    for x in servers:
+        _fix_dr(x)
     return resolver
 
 
@@ -500,6 +517,18 @@ class Handler(BaseHTTPRequestHandler):
                          'attachment; filename="sb-client.json"')
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # 自检头: curl -I 拉取链接即可确认分发的是新代码且 resolver 在位,
+        # 不用把整份配置下载下来翻。旧进程没有这个头 = 服务没重启。
+        try:
+            _cfg = json.loads(body)
+            _ddr = (_cfg.get("route") or {}).get(
+                "default_domain_resolver") or {}
+            _tag = _ddr.get("server") if isinstance(_ddr, dict) else _ddr
+            self.send_header("X-SB-Domain-Resolver", str(_tag or "missing"))
+            self.send_header("X-SB-Outbounds",
+                             str(len(_cfg.get("outbounds") or [])))
+        except Exception:
+            pass
         self.end_headers()
         if write_body:
             self.wfile.write(body)

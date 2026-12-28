@@ -69,6 +69,14 @@ class DomainResolverTest(unittest.TestCase):
         self.assertEqual(cfg["route"]["default_domain_resolver"],
                          {"server": "doh-main"})
 
+    def test_outbound_dangling_domain_resolver_repaired(self):
+        frag = out_frag()
+        frag["90-outbounds.json"]["outbounds"][0]["domain_resolver"] = \
+            {"server": "gone"}
+        cfg = load({"02-dns.json": DNS2, **frag})
+        self.assertEqual(cfg["outbounds"][1]["domain_resolver"],
+                         {"server": "doh-main"})
+
     def test_existing_resolver_kept_detour_stripped(self):
         dns = json.loads(json.dumps(DNS2))
         dns["dns"]["servers"][0]["detour"] = "PROXY"

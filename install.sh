@@ -445,6 +445,23 @@ do_client() {
     # 为了它只有几十行、但需要能单独读单独改。
     cp -f "$SRC_DIR/src/client/sub_server.py" "$CLI_ROOT/share-state/sub_server.py" 2>/dev/null || true
     chmod +x "$CLI_ROOT/share-state/sub_server.py" 2>/dev/null || true
+    # 更新文件不等于更新进程: 分发服务常驻内存跑旧代码, 必须重启,
+    # 否则手机拉到的还是旧逻辑 (missing domain resolver 实测)。
+    if command -v systemctl >/dev/null 2>&1 \
+       && systemctl is-active -q sb-client-sub 2>/dev/null; then
+        if systemctl restart sb-client-sub 2>/dev/null; then
+            ok "配置分发服务已重启 (加载新代码)"
+        else
+            warn "配置分发服务重启失败, 请手动: systemctl restart sb-client-sub"
+        fi
+    elif [[ -s "$CLI_ROOT/share-state/sub.pid" ]]; then
+        _sp=$(cat "$CLI_ROOT/share-state/sub.pid" 2>/dev/null)
+        if [[ "$_sp" =~ ^[0-9]+$ ]] && kill -0 "$_sp" 2>/dev/null \
+           && tr '\0' ' ' < "/proc/$_sp/cmdline" 2>/dev/null | grep -q sub_server; then
+            kill "$_sp" 2>/dev/null; sleep 1
+            warn "旧分发临时进程已停, 请在面板菜单 19 重新启动分发"
+        fi
+    fi
     ok "项目文件"
     if [[ ! -x "$CLI_ROOT/core/sing-box" ]]; then
         info "正在安装 Sing-box 内核..."
