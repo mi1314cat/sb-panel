@@ -143,6 +143,8 @@ print_tun_links() { # <原分享链接>
 
 # 聚合全部节点 outbound → 一份 client profile (selector PROXY + urltest AUTO + route.final)
 gen_full_profile() {
+    # 聚合前先隔离悬空产物 (节点已删残留), 否则一条死产物中止全量分享
+    sb_prune_orphan_artifacts
     local out="$SB_OUT_DIR/sb_client-all.json"
     local srvname; srvname="$(sb_server_name)"
     python3 - "$SB_OUT_DIR" "$out" "$srvname" <<'PY'
@@ -337,6 +339,7 @@ SB_YAML_SHARE_TAG="mihomo-all"
 
 # 生成全量 mihomo YAML (proxies + PROXY/AUTO 组), 数据源是 out/sb_client-*.json
 _sb_gen_merged_yaml() { # <输出 yaml>
+    sb_prune_orphan_artifacts
     local out="$1" here
     here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
     [[ -f "$here/to_mihomo.py" ]] || { print_error "缺少 to_mihomo.py, 无法生成 mihomo YAML"; return 1; }
@@ -438,7 +441,8 @@ _sb_share_content_file() { # <tag> <输出文件>  0=成功
 #
 # 校验收口 (权威是 config/*.json 的 inbounds, 不是产物文件):
 #   1) 分享内容里每个 outbound 的 tag 必须能在 inbounds[].tag 里找到
-#      (兼容聚合产物的 "<服务器前缀>-" 前缀, 与 shadowtls 的内层 "<tag>-out");
+#      (兼容聚合产物的 "<服务器前缀>-" 前缀, 与 shadowtls 外壳 "<tag>-out"
+#       及旧版 sbcli 的 "<tag>-shadowtls");
 #   2) 直连节点的 server_port 必须等于该 inbound 的 listen_port;
 #      CDN 节点跳过 —— 它只监听 127.0.0.1, 客户端走 域名:443, 两者本来不同;
 #   3) 端口当前是否真的在监听 (ss): 只告警不拦 —— 刚写完配置还没 reload 时
@@ -457,18 +461,96 @@ _sb_live_index_file() {
     printf '%s' "$f"
 }
 
-# 在索引里找 tag (允许 "<前缀>-<tag>" 与 "<tag>-out" 两种写法)
-_sb_live_lookup() { # <tag> <索引文件> -> "listen\tport" (找不到则空)
-    local t="$1" ix="$2" base="${1%-out}"
-    # 末尾的 length(...) > length($1) 守卫是必须的: awk 的 index() 找不到时
-    # 返回 0, 而"恰好等长"时 length(b)-length($1) 也是 0 —— 少了守卫就会把
-    # "base 正好等于索引里的 tag" 当成"后缀匹配"而误命中别的节点。
-    awk -F'\t' -v t="$t" -v b="$base" '
-        $1 == t { print; exit }
-        $1 == b { print; exit }
-        index(t, "-" $1) == length(t) - length($1) && length(t) > length($1) { print; exit }
-        index(b, "-" $1) == length(b) - length($1) && length(b) > length($1) { print; exit }
-    ' "$ix"
+# 在索引里找 tag。允许的写法:
+#   "<tag>"                 本体
+#   "<前缀>-<tag>"          聚合产物加的服务器前缀
+#   "<tag>-out"             shadowtls 客户端外壳 (菜单/batch 命名)
+#   "<tag>-shadowtls"       shadowtls 客户端外壳 (旧版 sbcli 命名, 存量产物)
+#   上面两种外壳再带服务器前缀 ("SB-shadowtls01-shadowtls")
+# ★ 2026-12-28 实锤: sbcli 建的 shadowtls 外壳是 "-shadowtls" 后缀, 本函数
+#   原来只剥 "-out", 于是节点明明活着、端口一致, create-all 仍报"产物旧"
+#   中止全部 SB 分享。外壳后缀必须两种都认; 新产物已统一 "-out" (sbcli.py)。
+# 匹配优先级: 精确本体 > 剥外壳后精确 > 前缀后缀匹配, 避免同名近似 tag 误命中。
+_sb_live_lookup() { # <tag> <索引文件> -> "tag\tlisten\tport" (找不到则空)
+    python3 - "$1" "$2" <<'PY'
+import sys
+t, ix = sys.argv[1], sys.argv[2]
+rows = []
+try:
+    for line in open(ix, encoding="utf-8", errors="replace"):
+        parts = line.rstrip("\n").split("\t")
+        if parts and parts[0]:
+            rows.append((parts[0], line.rstrip("\n")))
+except OSError:
+    raise SystemExit(0)
+def strip_shell(x):
+    for suf in ("-shadowtls", "-out"):
+        if x.endswith(suf) and len(x) > len(suf):
+            return x[: -len(suf)]
+    return x
+base = strip_shell(t)
+for cand in (t, base):
+    for tag, line in rows:
+        if tag == cand:
+            print(line); raise SystemExit(0)
+for cand in (t, base):
+    for tag, line in rows:
+        if len(cand) > len(tag) and cand.endswith("-" + tag):
+            print(line); raise SystemExit(0)
+PY
+}
+
+# 悬空产物自愈: 节点已删/改名后残留的 sb_client-<tag>.json 会被聚合读进去,
+# 一致性校验随即中止整份 create-all —— 一条死产物拖死全部节点分享。
+# 聚合前把"所有 outbound 都对不上真实 inbound"的产物隔离改名
+# (<file>.orphan-<时间戳>, 不删, 可恢复) 并明确告警, 其余节点照常分享。
+# 安全边界: 索引为空 (没建过节点/配置读不到) 时绝不动任何产物 —— 那时
+# 分不清"全是幽灵"还是"我们瞎了", 交给一致性校验如实报错。
+sb_prune_orphan_artifacts() {
+    local ix; ix=$(_sb_live_index_file)
+    [[ -s "$ix" ]] || { rm -f "$ix"; return 0; }
+    python3 - "$SB_OUT_DIR" "$ix" <<'PY' >&2
+import glob, json, os, sys, time
+odir, ix = sys.argv[1], sys.argv[2]
+live = set()
+for line in open(ix, encoding="utf-8", errors="replace"):
+    p = line.rstrip("\n").split("\t")
+    if p and p[0]:
+        live.add(p[0])
+def strip_shell(x):
+    for suf in ("-shadowtls", "-out"):
+        if x.endswith(suf) and len(x) > len(suf):
+            return x[: -len(suf)]
+    return x
+def resolves(tag):
+    for cand in (tag, strip_shell(tag)):
+        if cand in live:
+            return True
+        if any(len(cand) > len(t) and cand.endswith("-" + t) for t in live):
+            return True
+    return False
+for f in sorted(glob.glob(os.path.join(odir, "sb_client-*.json"))):
+    if os.path.basename(f) == "sb_client-all.json":
+        continue
+    try:
+        obs = json.load(open(f, encoding="utf-8")).get("outbounds", [])
+    except Exception:
+        continue  # 坏 JSON 不隔离, 留给一致性校验如实报错
+    tags = [o.get("tag") for o in obs
+            if o.get("tag") and o.get("type") not in
+            ("selector", "urltest", "direct", "block", "dns")]
+    if tags and not any(resolves(t) for t in tags):
+        dest = "%s.orphan-%s" % (f, time.strftime("%Y%m%d%H%M%S"))
+        n = 1
+        while os.path.exists(dest):
+            n += 1
+            dest = "%s.orphan-%s-%d" % (f, time.strftime("%Y%m%d%H%M%S"), n)
+        os.rename(f, dest)
+        print("[Warn] 悬空产物已隔离 (节点不在服务端配置, 不再拖死全量分享): "
+              "%s -> %s" % (os.path.basename(f), os.path.basename(dest)))
+PY
+    rm -f "$ix"
+    return 0
 }
 
 # 校验一份客户端产物 (单节点或聚合) -> 0=一致, 1=有不一致 (原因写 stderr)

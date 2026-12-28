@@ -931,10 +931,14 @@ def build_node(env, proto, args):
             {"type": "shadowsocks", "tag": inner_tag, "listen": "127.0.0.1",
              "listen_port": inner_port, "method": method, "password": ss_pw},
         ]
+        # 客户端外壳 tag 与菜单/batch (shadowtls.sh) 统一为 "<tag>-out"。
+        # 旧版 sbcli 写 "<tag>-shadowtls", 而 share.sh 一致性校验只认 "-out",
+        # 于是 sbcli 建的 shadowtls 节点分享必被误判"产物旧"中止 (节点其实
+        # 活着)。校验侧已兼容两种后缀救存量产物, 新产物统一一种命名。
         outbounds = [
-            {"type": "shadowsocks", "tag": tag, "detour": f"{tag}-shadowtls",
+            {"type": "shadowsocks", "tag": tag, "detour": f"{tag}-out",
              "method": method, "password": ss_pw},
-            {"type": "shadowtls", "tag": f"{tag}-shadowtls", "server": server,
+            {"type": "shadowtls", "tag": f"{tag}-out", "server": server,
              "server_port": port, "version": 3, "password": password,
              "tls": {"enabled": True, "server_name": sni}},
         ]
