@@ -159,6 +159,72 @@ def _sanitize_outbounds(merged):
         merged.pop("endpoints", None)
 
 
+def _ensure_default_outbound(merged):
+    """兜底 route.final 指向的默认出站必须存在。
+
+    实机场景 (armbian, 内核 1.14.4): 旧 conf 的 selector 被订阅导入
+    重命名为 PROXY-src_<hash>, route.final 仍是 PROXY, 创建/启动服务
+    直接 FATAL "initialize outbound: default outbound not found: PROXY"。
+    更新只换脚本不 regen 时 stale 90 片段一直留着, 这一层必须自愈:
+      * final 已存在 -> 不动
+      * 有 PROXY* / 任一 selector -> final 对齐到它
+      * 只有节点 -> 补建 PROXY selector
+      * 什么都没有 -> direct
+    同时修 selector/urltest 的悬空成员与 default。返回 final tag。
+    """
+    route = merged.get("route")
+    if route is None:
+        route = merged["route"] = {}
+    if not isinstance(route, dict):
+        raise ValueError("route is not a JSON object")
+    obs = merged.get("outbounds") or []
+    if not isinstance(obs, list):
+        raise ValueError("outbounds is not a list")
+    eps = merged.get("endpoints") or []
+    tags = [o.get("tag") for o in obs if isinstance(o, dict) and o.get("tag")]
+    tags += [e.get("tag") for e in eps if isinstance(e, dict) and e.get("tag")]
+    tagset = set(tags)
+    # 修组内悬空成员/default, 空组删掉 (final 若指它下面会再对齐)
+    keep = []
+    for o in obs:
+        if isinstance(o, dict) and o.get("type") in ("selector", "urltest") \
+                and isinstance(o.get("outbounds"), list):
+            members = [m for m in o["outbounds"] if m in tagset and m != o.get("tag")]
+            if not members:
+                continue
+            o = dict(o, outbounds=members)
+            if o.get("default") not in members:
+                o["default"] = members[0]
+        keep.append(o)
+    merged["outbounds"] = obs = keep
+    tags = [o.get("tag") for o in obs if isinstance(o, dict) and o.get("tag")]
+    tags += [e.get("tag") for e in eps if isinstance(e, dict) and e.get("tag")]
+    tagset = set(tags)
+    final = route.get("final")
+    if final in tagset:
+        return final
+    selectors = [o["tag"] for o in obs
+                 if isinstance(o, dict) and o.get("type") == "selector" and o.get("tag")]
+    pick = next((t for t in selectors if t == "PROXY" or t.startswith("PROXY-")), None)
+    if pick is None and selectors:
+        pick = selectors[0]
+    if pick is None:
+        real = [o["tag"] for o in obs if isinstance(o, dict) and o.get("tag")
+                and o.get("type") not in ("direct", "block", "dns", "selector", "urltest")]
+        real += [e["tag"] for e in eps if isinstance(e, dict) and e.get("tag")]
+        if real:
+            obs.append({"type": "selector", "tag": "PROXY",
+                        "outbounds": real, "default": real[0]})
+            pick = "PROXY"
+        elif "direct" in tagset:
+            pick = "direct"
+        else:
+            obs.append({"type": "direct", "tag": "direct"})
+            pick = "direct"
+    route["final"] = pick
+    return pick
+
+
 _BOOTSTRAP_DNS = {"type": "https", "tag": "dns-direct",
                   "server": "223.5.5.5", "server_port": 443,
                   "path": "/dns-query",
@@ -277,6 +343,11 @@ def migrate_confdir(confdir, sub_json=None):
         return None
     # 深拷贝再兜底, 避免 merged 与片段共享对象导致变化检测失真
     merged = json.loads(json.dumps(merged))
+    _sanitize_outbounds(merged)
+    if merged.get("outbounds") and not any(
+            o.get("tag") == "direct" for o in merged["outbounds"]):
+        merged["outbounds"].insert(0, {"type": "direct", "tag": "direct"})
+    _ensure_default_outbound(merged)
     resolver = _ensure_domain_resolver(merged)
     tags = [x.get("tag") for x in merged["dns"]["servers"]]
     if resolver not in tags:
@@ -297,12 +368,11 @@ def migrate_confdir(confdir, sub_json=None):
     if dns_item is not None:
         dns_item[1]["dns"] = merged["dns"]
     if out_item is not None and isinstance(merged.get("outbounds"), list):
-        fixed = {o.get("tag"): o.get("domain_resolver")
-                 for o in merged["outbounds"] if isinstance(o, dict)}
-        for o in out_item[1].get("outbounds") or []:
-            if isinstance(o, dict) and o.get("tag") in fixed \
-                    and "domain_resolver" in o:
-                o["domain_resolver"] = fixed[o["tag"]]
+        # 持久化修复后的完整出站表 (含补建的 PROXY/direct 与悬空清理),
+        # 否则本机内核直读 conf 仍报 default outbound not found。
+        out_item[1]["outbounds"] = merged["outbounds"]
+        if merged.get("endpoints"):
+            out_item[1]["endpoints"] = merged["endpoints"]
     for fp, frag, before in frags:
         if json.dumps(frag, sort_keys=True) == before:
             continue
@@ -387,6 +457,7 @@ def load_config(confdir, with_tun=False, platform="desktop"):
     if not any(o.get("tag") == "direct" for o in merged["outbounds"]):
         merged["outbounds"].insert(0, {"type": "direct", "tag": "direct"})
 
+    _ensure_default_outbound(merged)
     # 1.14+ 域名节点 resolver 兜底 (tun 与非 tun 都要, 见 helper)
     resolver = _ensure_domain_resolver(merged)
 
@@ -515,7 +586,7 @@ def load_config(confdir, with_tun=False, platform="desktop"):
                     srv.pop("detour", None)
                 elif srv.get("type") in ("https", "quic", "tls", "h3",
                                          "http", "tcp", "udp"):
-                    srv["detour"] = "PROXY"
+                    srv["detour"] = (merged.get("route") or {}).get("final") or "PROXY"
             # final 优先境外上游, 但不能是引导 resolver (除非只有它)
             for srv in ordered:
                 if srv.get("tag") and srv["tag"] != resolver:

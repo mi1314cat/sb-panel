@@ -137,3 +137,44 @@ class MigrateTest(unittest.TestCase):
     def test_migrate_empty_conf_noop(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertIsNone(ss.migrate_confdir(d))
+
+
+class DefaultOutboundTest(unittest.TestCase):
+    def test_proxy_src_selector_final_realigned(self):
+        # armbian 实机: selector=PROXY-src_<hash>, final=PROXY -> FATAL
+        frag = {"90-outbounds.json": {
+            "outbounds": [dict(DOMAIN_NODE),
+                          {"type": "selector", "tag": "PROXY-src_abc",
+                           "outbounds": ["cdn", "gone"], "default": "gone"}],
+            "route": {"final": "PROXY", "rules": []}}}
+        cfg = load({"02-dns.json": DNS2, **frag})
+        self.assertEqual(cfg["route"]["final"], "PROXY-src_abc")
+        sel = [o for o in cfg["outbounds"] if o["tag"] == "PROXY-src_abc"][0]
+        self.assertEqual(sel["outbounds"], ["cdn"])
+        self.assertEqual(sel["default"], "cdn")
+        by_tag = {s["tag"]: s for s in cfg["dns"]["servers"]}
+        self.assertEqual(by_tag["doh-fallback"]["detour"], "PROXY-src_abc")
+
+    def test_no_selector_builds_proxy(self):
+        frag = {"90-outbounds.json": {
+            "outbounds": [dict(DOMAIN_NODE)],
+            "route": {"final": "PROXY", "rules": []}}}
+        cfg = load({"02-dns.json": DNS2, **frag}, tun=False)
+        self.assertEqual(cfg["route"]["final"], "PROXY")
+        self.assertIn("PROXY", [o["tag"] for o in cfg["outbounds"]])
+
+    def test_migrate_persists_final_fix(self):
+        with tempfile.TemporaryDirectory() as root:
+            conf = os.path.join(root, "conf"); os.makedirs(conf)
+            frag = {"outbounds": [dict(DOMAIN_NODE),
+                    {"type": "selector", "tag": "PROXY-src_abc",
+                     "outbounds": ["cdn"], "default": "cdn"}],
+                    "route": {"final": "PROXY", "rules": []}}
+            with open(os.path.join(conf, "90-outbounds.json"), "w") as fh:
+                json.dump(frag, fh)
+            with open(os.path.join(conf, "02-dns.json"), "w") as fh:
+                json.dump(DNS2, fh)
+            ss.migrate_confdir(conf)
+            saved = json.load(open(os.path.join(conf, "90-outbounds.json")))
+            self.assertEqual(saved["route"]["final"], "PROXY-src_abc")
+            self.assertIn("direct", [o["tag"] for o in saved["outbounds"]])
