@@ -182,6 +182,23 @@ fetch() {
     fi
 }
 
+# 源码新鲜度校验: 新 install.sh 配旧源码缓存会静默装旧文件
+# (armbian 实测 sub_server.py 无 migrate_confdir)。校验不过强制重拉一次, 仍不过 die。
+verify_src() {
+    grep -q migrate_confdir "$SRC_DIR/src/client/sub_server.py" 2>/dev/null
+}
+force_refetch() {
+    warn "源码缓存过旧, 强制重新拉取"
+    rm -rf "$SRC_DIR"
+    git clone -q --depth 1 --branch "$SB_REF" "$REPO" "$SRC_DIR" 2>/dev/null \
+      || { curl -fsSL --max-time 120 "https://codeload.github.com/mi1314cat/sb-panel/tar.gz/refs/heads/$SB_REF?ts=$(date +%s)" -o /tmp/sbpanel.tar.gz 2>/dev/null \
+           && mkdir -p "$SRC_DIR" \
+           && tar -xzf /tmp/sbpanel.tar.gz -C "$SRC_DIR" --strip-components=1 2>/dev/null; } \
+      || die "强制拉取失败 (检查网络)"
+    verify_src || die "拉取到的源码仍是旧版 (GitHub 缓存/镜像未更新), 请稍后重试"
+    ok "源码已强制更新"
+}
+
 server_ver() { "$SRV_ROOT/sing-box" version 2>/dev/null | head -1 | awk '{print $3}'; }
 
 config_ok() { SB_ROOT="$SRV_ROOT" bash "$SRV_ROOT/sing-box.sh" check >/dev/null 2>&1; }
@@ -228,7 +245,7 @@ fetch_soft() {
     local v_cur v_rem
     v_cur=$(cat "$SRV_ROOT/VERSION" 2>/dev/null | tr -d '[:space:]')
     if [[ -n "$v_cur" ]]; then
-        v_rem=$(curl -fsSL --max-time 8 "$REPO/raw/refs/heads/$SB_REF/VERSION" 2>/dev/null | tr -d '[:space:]')
+        v_rem=$(curl -fsSL --max-time 8 "https://raw.githubusercontent.com/mi1314cat/sb-panel/$SB_REF/VERSION" 2>/dev/null | tr -d '[:space:]')
         if [[ -n "$v_rem" && "$v_cur" == "$v_rem" ]]; then
             return 10
         fi
@@ -444,6 +461,9 @@ do_client() {
     # 缺了它菜单 19 会起不来 —— 单独抽成文件而不是塞进 client.sh, 就是
     # 为了它只有几十行、但需要能单独读单独改。
     cp -f "$SRC_DIR/src/client/sub_server.py" "$CLI_ROOT/share-state/sub_server.py" || die "分发服务复制失败"
+    cmp -s "$SRC_DIR/src/client/sub_server.py" "$CLI_ROOT/share-state/sub_server.py" \
+        && grep -q migrate_confdir "$CLI_ROOT/share-state/sub_server.py" \
+        || die "分发服务文件替换校验失败 (仍是旧版), 请重新运行一键更新"
     chmod +x "$CLI_ROOT/share-state/sub_server.py" 2>/dev/null || true
     # 更新即迁移旧 conf/sub.json 补 default_domain_resolver 并校验;
     # 只换文件不迁移, 旧 route 片段与快照里 resolver 一直是空的。
@@ -580,6 +600,7 @@ deps_check || exit 1
 fetch
 frc=$?
 if [[ $frc -ne 0 && $frc -ne 10 ]]; then exit 1; fi
+[[ -n "$SB_LOCAL_SRC" ]] || verify_src || force_refetch
 
 if [[ -z "$MODE" ]]; then
     if [[ -n "${SB_NONINTERACTIVE:-}" ]]; then
