@@ -174,7 +174,9 @@ class MigrateTest(unittest.TestCase):
                                             platform="android"))
             self.assertEqual(cfg["route"]["default_domain_resolver"],
                              {"server": "doh-main"})
-            self.assertNotIn("override_android_vpn", cfg["route"])
+            self.assertTrue(cfg["route"]["override_android_vpn"])
+            self.assertEqual(cfg["route"]["default_network_strategy"],
+                             "fallback")
             # 幂等: 第二次不再改片段
             before = open(os.path.join(conf, "90-outbounds.json")).read()
             self.assertEqual(ss.migrate_confdir(conf), "doh-main")
@@ -311,8 +313,8 @@ class SelectorDefaultAutoTest(unittest.TestCase):
         self.assertNotIn("override_android_vpn", cfg["route"])
 
 
-class AndroidIpv6AutoTest(unittest.TestCase):
-    def test_android_auto_excludes_ipv6_literal_keeps_manual(self):
+class AndroidDirectNodeTest(unittest.TestCase):
+    def test_android_keeps_ipv6_direct_in_auto_and_override(self):
         frag = {"90-outbounds.json": {
             "outbounds": [dict(DOMAIN_NODE),
                           {"type": "hysteria2", "tag": "v6node",
@@ -337,8 +339,14 @@ class AndroidIpv6AutoTest(unittest.TestCase):
             desk = json.loads(ss.load_config(d, with_tun=True,
                                              platform="desktop"))
         by = {o["tag"]: o for o in cfg["outbounds"]}
-        self.assertEqual(by["AUTO"]["outbounds"], ["cdn"])
+        # 回退: 直连节点不排除, AUTO 全成员靠 urltest 挑
+        self.assertEqual(by["AUTO"]["outbounds"], ["v6node", "cdn"])
+        self.assertTrue(cfg["route"]["override_android_vpn"])
+        self.assertEqual(cfg["route"]["default_network_strategy"],
+                         "fallback")
         self.assertIn("v6node", by["PROXY"]["outbounds"])
         self.assertEqual(by["PROXY"]["default"], "AUTO")
         by_d = {o["tag"]: o for o in desk["outbounds"]}
         self.assertEqual(by_d["AUTO"]["outbounds"], ["v6node", "cdn"])
+        self.assertNotIn("override_android_vpn", desk["route"])
+        self.assertNotIn("default_network_strategy", desk["route"])

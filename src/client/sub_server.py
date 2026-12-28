@@ -108,10 +108,10 @@ def load_token(path):
 def tun_inbound(platform="desktop"):
     """按平台生成 TUN 入站模板。
 
-    desktop 与 android 入站相同。route 侧绝不写 override_android_vpn:
-    它是把**别人的** Android VPN 当上游网卡, sing-box 自己就是 VPN 时
-    写 true 会把自家 TUN 当默认接口, 内核剔除自家接口后找不到上游,
-    所有出站报 "no available network interface" (手机最新内核实测)。
+    desktop 与 android 入站相同, 差别在 route 侧 (见 load_config):
+    android 写 override_android_vpn=true (更新前手机实测可用配置;
+    2026-12-28 曾误删, 之后直连节点全灭只剩 CDN, 已回退);
+    desktop 绝不写 (Android 专属字段)。
     """
     if platform not in ("android", "desktop"):
         raise ValueError("unknown platform: %r" % (platform,))
@@ -653,44 +653,27 @@ def load_config(confdir, with_tun=False, platform="desktop"):
             raise ValueError("route.rules is not a list")
         _fix_rules_for_tun(route["rules"])
 
-        # 防路由回环: auto_detect_interface=true 让出站绑定物理网卡
-        # (Android 上由平台接口监视器 + VpnService.protect 实现)。
-        # override_android_vpn 必须摘掉: 官方语义是"接受 Android VPN
-        # 作为上游网卡", 只适用于 sing-box 上面还套着另一个 VPN 的
-        # 场景; sing-box 自己就是 VPN 时写 true, 默认接口会指向自家
-        # TUN, 内核把自家接口从候选剔除后无上游可用, 域名节点解析、
-        # DNS detour、普通出站全部 "no available network interface"
-        # (2026-12-28 手机更新最新内核实测, 测速/网页全灭)。
+        # 防路由回环 + 安卓网卡选择 (回退更新前实测可用配置):
+        # auto_detect_interface=true 让出站绑定物理网卡防回灌 TUN;
+        # android 必须同时 override_android_vpn=true —— 这是更新前
+        # 手机直连节点可用的原配置。2026-12-28 曾以"语义不对"为由
+        # 误删该字段并把 IPv6 直连节点移出 AUTO, 结果手机只有 CDN
+        # 域名节点能连、直连全 timeout (同网络 Linux 分发机正常,
+        # 节点没坏)。用户实测优先于语义推断, 回退原配置, 且不再
+        # 排除任何节点: AUTO 保留全部成员靠 urltest 自己挑。
+        # 另加官方 fallback 网络策略: 默认网络 (Wi-Fi) 拨不通时
+        # 并发试其他网络 (蜂窝/以太网), 救 Wi-Fi IPv6 路由异常时
+        # 直连节点被绑死在 wlan0 的情况。desktop 不写安卓字段。
         route["auto_detect_interface"] = True
-        route.pop("override_android_vpn", None)
-
         if platform == "android":
-            # 安卓与 Linux 同网络结果不同 (2026-12-28 手机日志): CDN
-            # 域名节点 available, server 为 IPv6 字面量的直连节点全部
-            # dial wlan0 i/o timeout; 同网络 Linux 分发机有 IPv6 路由
-            # 能用。节点没坏, 是手机 Wi-Fi 无 IPv6 上游。安卓分发把
-            # IPv6 字面量节点移出 urltest 自动组 (仍保留在 selector
-            # 可手动选), 避免 AUTO/默认流量落到手机不可达的节点;
-            # 若组内只剩 IPv6 节点则不删, 免得发空组。
-            import ipaddress
-            v6_tags = set()
-            for o in merged.get("outbounds") or []:
-                if not isinstance(o, dict):
-                    continue
-                try:
-                    if ipaddress.ip_address(
-                            str(o.get("server", ""))).version == 6:
-                        v6_tags.add(o.get("tag"))
-                except ValueError:
-                    pass
-            if v6_tags:
-                for o in merged.get("outbounds") or []:
-                    if isinstance(o, dict) and o.get("type") == "urltest" \
-                            and isinstance(o.get("outbounds"), list):
-                        kept = [m for m in o["outbounds"]
-                                if m not in v6_tags]
-                        if kept:
-                            o["outbounds"] = kept
+            route["override_android_vpn"] = True
+            route.setdefault("default_network_strategy", "fallback")
+            route.setdefault("default_fallback_network_type",
+                             ["cellular", "ethernet", "other"])
+        else:
+            route.pop("override_android_vpn", None)
+            route.pop("default_network_strategy", None)
+            route.pop("default_fallback_network_type", None)
 
         # ---- DNS 上游的可达性: TUN 模式下必须挑直连能通的 -------------
         #
@@ -903,7 +886,7 @@ class Handler(BaseHTTPRequestHandler):
         """平台: 默认取启动参数 --platform, 单次请求可用 ?platform= 覆盖。
 
         覆盖是为了同一分发服务同时给手机和桌面发 TUN 配置; 不带参数时
-        严格按 --platform; 两平台都不写 override_android_vpn。
+        严格按 --platform; android 写 override_android_vpn, desktop 不写。
         非法平台值返回 None, 调用方按 503 处理, 不猜。
         """
         qs = up.parse_qs(up.urlsplit(self.path).query)
@@ -946,8 +929,8 @@ def main():
     ap.add_argument("--config-dir", required=True)
     ap.add_argument("--platform", choices=("android", "desktop"),
                     default="desktop",
-                    help="TUN 模板平台 (默认 desktop: 不写 "
-                         "override_android_vpn 永不写)")
+                    help="TUN 模板平台 (默认 desktop 不写 override_android_vpn, "
+                         "android 写 true)")
     ap.add_argument("--migrate", action="store_true",
                     help="只迁移旧 conf/sub.json 补 resolver 后退出")
     ap.add_argument("--sub-json", default=None,
