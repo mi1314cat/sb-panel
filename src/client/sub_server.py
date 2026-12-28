@@ -98,6 +98,22 @@ def _is_foreign_resolver(srv):
     return False
 
 
+def _strip_unknown_group_fields(obs):
+    """清理组出站未知字段: default 只有 selector 有, urltest 没有。
+
+    sing-box selector 选项含 default (1.14.11 check 实测合法), urltest
+    选项只有 outbounds/url/interval/tolerance 等, 带 default 直接
+    FATAL 'decode config: outbounds[N].default: unknown field "default"'
+    (armbian 1.14.4 菜单 12 实机)。上一轮 _ensure_default_outbound
+    对 selector/urltest 一视同仁补 default, 把 AUTO(urltest) 写坏并经
+    migrate 持久化进 90-*.json, 本机内核直读即崩。这里对一切非
+    selector 出站摘掉 default (含外部导入的 PCC 片段)。
+    """
+    for o in obs or []:
+        if isinstance(o, dict) and o.get("type") != "selector":
+            o.pop("default", None)
+
+
 def _sanitize_outbounds(merged):
     """分发前清理旧格式出站: SSR 删除、旧 WireGuard outbound 转 endpoint。
 
@@ -147,11 +163,14 @@ def _sanitize_outbounds(merged):
                 if not members:
                     continue    # 空组删掉, 不能留悬空引用
                 o = dict(o, outbounds=members)
-                if o.get("default") in removed or o.get("default") not in members:
+                if o.get("type") == "selector" and (
+                        o.get("default") in removed
+                        or o.get("default") not in members):
                     if "default" in o:
                         o["default"] = members[0]
             pruned.append(o)
         keep = pruned
+    _strip_unknown_group_fields(keep)
     merged["outbounds"] = keep
     if eps:
         merged["endpoints"] = eps
@@ -193,8 +212,12 @@ def _ensure_default_outbound(merged):
             if not members:
                 continue
             o = dict(o, outbounds=members)
-            if o.get("default") not in members:
-                o["default"] = members[0]
+            # default 只有 selector 有; urltest 带 default 内核直接 FATAL
+            if o.get("type") == "selector":
+                if o.get("default") not in members:
+                    o["default"] = members[0]
+            else:
+                o.pop("default", None)
         keep.append(o)
     merged["outbounds"] = obs = keep
     tags = [o.get("tag") for o in obs if isinstance(o, dict) and o.get("tag")]
@@ -367,6 +390,11 @@ def migrate_confdir(confdir, sub_json=None):
         route_item[1]["route"] = merged["route"]
     if dns_item is not None:
         dns_item[1]["dns"] = merged["dns"]
+    # 每个片段各自的出站表也清未知字段 (urltest.default 等): 内核直读
+    # conf/ 时逐片段合并, 只清最后片段救不了 earlier 片段里的坏字段。
+    for _, frag, _ in frags:
+        if isinstance(frag.get("outbounds"), list):
+            _strip_unknown_group_fields(frag["outbounds"])
     if out_item is not None and isinstance(merged.get("outbounds"), list):
         # 持久化修复后的完整出站表 (含补建的 PROXY/direct 与悬空清理),
         # 否则本机内核直读 conf 仍报 default outbound not found。

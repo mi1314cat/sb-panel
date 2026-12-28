@@ -178,3 +178,38 @@ class DefaultOutboundTest(unittest.TestCase):
             saved = json.load(open(os.path.join(conf, "90-outbounds.json")))
             self.assertEqual(saved["route"]["final"], "PROXY-src_abc")
             self.assertIn("direct", [o["tag"] for o in saved["outbounds"]])
+
+
+class UrltestDefaultTest(unittest.TestCase):
+    def test_urltest_default_stripped_selector_kept(self):
+        # armbian 实机: outbounds[19].default unknown field (AUTO urltest)
+        frag = {"90-outbounds.json": {
+            "outbounds": [dict(DOMAIN_NODE),
+                          {"type": "urltest", "tag": "AUTO",
+                           "outbounds": ["cdn"], "default": "cdn"},
+                          {"type": "selector", "tag": "PROXY",
+                           "outbounds": ["AUTO", "cdn"], "default": "AUTO"}],
+            "route": {"final": "PROXY", "rules": []}}}
+        cfg = load({**frag, "02-dns.json": DNS2}, tun=False)
+        by = {o["tag"]: o for o in cfg["outbounds"]}
+        self.assertNotIn("default", by["AUTO"])
+        self.assertEqual(by["PROXY"]["default"], "AUTO")
+
+    def test_migrate_strips_urltest_default_persisted(self):
+        with tempfile.TemporaryDirectory() as root:
+            conf = os.path.join(root, "conf"); os.makedirs(conf)
+            frag = {"outbounds": [dict(DOMAIN_NODE),
+                    {"type": "urltest", "tag": "AUTO",
+                     "outbounds": ["cdn"], "default": "cdn"},
+                    {"type": "selector", "tag": "PROXY",
+                     "outbounds": ["AUTO"], "default": "AUTO"}],
+                    "route": {"final": "PROXY", "rules": []}}
+            with open(os.path.join(conf, "90-pcc.json"), "w") as fh:
+                json.dump(frag, fh)
+            with open(os.path.join(conf, "02-dns.json"), "w") as fh:
+                json.dump(DNS2, fh)
+            ss.migrate_confdir(conf)
+            saved = json.load(open(os.path.join(conf, "90-pcc.json")))
+            by = {o["tag"]: o for o in saved["outbounds"]}
+            self.assertNotIn("default", by["AUTO"])
+            self.assertEqual(by["PROXY"]["default"], "AUTO")
