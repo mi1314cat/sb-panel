@@ -122,6 +122,39 @@ class Env:
             d.mkdir(parents=True, exist_ok=True)
 
 
+
+
+def detect_public_ipv4() -> str:
+    """探测本机公网 IPv4（网卡 global 地址优先，其次出口探测）。
+    推荐配置给用户无脑用：没给 --server 时绝不能把 127.0.0.1 写进
+    客户端产物——用户拿到分享链接在别的机器上永远连不上。"""
+    import ipaddress
+    import subprocess
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4:
+                ip = parts[3].split("/")[0]
+                try:
+                    if ipaddress.ip_address(ip).is_global:
+                        return ip
+                except ValueError:
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import urllib.request
+        with urllib.request.urlopen("https://api.ipify.org", timeout=6) as r:
+            ip = r.read().decode().strip()
+        if ipaddress.ip_address(ip).is_global:
+            return ip
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 def log(*args):
     print(*args, file=sys.stderr, flush=True)
 
@@ -560,13 +593,13 @@ def build_node(env, proto, args):
     domain = getattr(args, "domain", None)
     sni = getattr(args, "sni", None) or domain or (
         "www.microsoft.com" if proto in ("reality", "shadowtls") else "example.com")
-    server = getattr(args, "server", None) or domain or "127.0.0.1"
+    server = getattr(args, "server", None) or domain or detect_public_ipv4() or "127.0.0.1"
     username = getattr(args, "username", None) or "user"
     uid = getattr(args, "uuid", None) or str(uuid_mod.uuid4())
     password = getattr(args, "password", None) or gen_password()
     warnings = []
     if server == "127.0.0.1" and not getattr(args, "server", None):
-        warnings.append("未给 --server，客户端配置 server 暂填 127.0.0.1，上线前请改成服务器地址")
+        warnings.append("未能探测公网地址，客户端配置 server 暂填 127.0.0.1，请用 --server 指定服务器地址后重建")
 
     # TLS / 证书
     cert_arg, key_arg = getattr(args, "cert", None), getattr(args, "key", None)

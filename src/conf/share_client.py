@@ -196,6 +196,33 @@ def cmd_ensure(_):
     return 1
 
 
+
+def cmd_public_base(_):
+    """打印公开 base (域名反代地址); 未配置打印空行。
+    来源优先级: 环境变量 SHARE_PUBLIC_BASE > health.public_base >
+    /etc/proxy-share-service/env 的 SHARE_PUBLIC_BASE。"""
+    import os
+    v = os.environ.get("SHARE_PUBLIC_BASE", "").strip().rstrip("/")
+    if not v:
+        try:
+            status, data = request("GET", "/api/v1/health", auth=False, timeout=4)
+            if status == 200 and isinstance(data, dict):
+                v = str(data.get("public_base") or "").strip().rstrip("/")
+        except SystemExit:
+            pass
+    if not v:
+        try:
+            for line in open("/etc/proxy-share-service/env", encoding="utf-8"):
+                if line.startswith("SHARE_PUBLIC_BASE="):
+                    v = line.split("=", 1)[1].strip().strip('"').rstrip("/")
+        except OSError:
+            pass
+    if v and not v.startswith(("http://", "https://")):
+        v = ""
+    print(v)
+    return 0
+
+
 def cmd_token_file(_):
     print(TOKEN_FILE)
     return 0
@@ -289,6 +316,7 @@ def main() -> int:
     sub.add_parser("health").set_defaults(fn=cmd_health)
     sub.add_parser("port").set_defaults(fn=cmd_port)
     sub.add_parser("ensure").set_defaults(fn=cmd_ensure)
+    sub.add_parser("public-base").set_defaults(fn=cmd_public_base)
     sub.add_parser("token-file").set_defaults(fn=cmd_token_file)
 
     p = sub.add_parser("list"); p.add_argument("--type", default=""); p.set_defaults(fn=cmd_list)

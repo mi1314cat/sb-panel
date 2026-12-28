@@ -346,8 +346,8 @@ client_info_menu() {
 # 输入 old 仍可进旧 batch.sh 全协议菜单。
 batch_checkbox_menu() {
     print_title "勾选协议批量生成"
-    echo -e "${CYAN}推荐集 (回车默认):${RESET} reality,anytls,shadowsocks,snell" >&2
-    echo -e "  直连基础组合: 覆盖 REALITY / AnyTLS / SS-2022 / Snell, 端口与暴露面适中。" >&2
+    echo -e "${CYAN}推荐集 (回车默认):${RESET} reality,hysteria2,anytls,shadowsocks" >&2
+    echo -e "  直连基础组合: 覆盖 REALITY / Hysteria2 / AnyTLS / SS-2022, 端口与暴露面适中。" >&2
     echo -e "${YELLOW}风险说明:${RESET}" >&2
     echo -e "  - 全选 (ALL) 会一次开十余个监听端口, 暴露面与被扫/被封概率都明显上升;" >&2
     echo -e "  - naive 客户端依赖与内核同目录的 libcronet.so, 缺失时产物连不上;" >&2

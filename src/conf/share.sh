@@ -117,7 +117,10 @@ ask_addr_family_now() {
 
 
 share_url_for() {   # 入参改成 token (存储已不在本地, 不再接受文件路径)
-    local tok="${1:-}" host
+    local tok="${1:-}" host pub=""
+    # 已挂域名反代时链接自动用域名 HTTPS (public_base), 否则回退 IP:端口
+    [[ -f "$SHARE_CLIENT" ]] && pub=$(python3 "$SHARE_CLIENT" public-base 2>/dev/null)
+    if [[ -n "$pub" ]]; then echo "$pub/share/$tok"; return 0; fi
     host=$(sb_addr_current)
     [[ -z "$host" ]] && host=$(default_server_ip)
     echo "http://$(sb_url_host "$host"):$(sb_share_port)/share/$tok"
