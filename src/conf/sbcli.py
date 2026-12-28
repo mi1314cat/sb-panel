@@ -152,6 +152,22 @@ def detect_public_ipv4() -> str:
             return ip
     except Exception:  # noqa: BLE001
         pass
+    # 无公网 IPv4 时退到公网 IPv6（监听 :: 双栈，产物写 IPv6 也能连）
+    try:
+        out = subprocess.run(["ip", "-6", "-o", "addr", "show", "scope", "global"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4:
+                ip = parts[3].split("/")[0]
+                try:
+                    a = ipaddress.ip_address(ip)
+                    if a.is_global and not a.is_private:
+                        return ip
+                except ValueError:
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
     return ""
 
 
