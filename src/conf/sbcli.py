@@ -20,6 +20,10 @@
     SB_SERVICE    默认 sing-box
     SB_SYSTEMD_UNIT_DIR  默认 /etc/systemd/system（uninstall 删 unit 用）
     SB_GITHUB_API_BASE   默认 https://api.github.com（kernel 下载用）
+    SB_SHARE_BASE_URL / SB_SHARE_ADMIN_TOKEN / SB_SHARE_ADMIN_TOKEN_FILE /
+    SB_SHARE_ETC / SB_SHARE_PORT_FILE
+                         公共分享服务定位覆盖（uninstall 吊销分享用；
+                         缺省按 /etc/proxy-share-service + /run 实际端口发现）
 """
 from __future__ import annotations
 
@@ -1254,6 +1258,122 @@ def cmd_endpoint_add(env, args):
 
 
 # ---------------------------------------------------------------- uninstall
+# 公共分享服务是 M/SB/X 共用的基础服务: 卸载 SB 只吊销 provider=sing-box
+# 的记录 (与 uninstall.sh 一致), 绝不停止/删除该服务, 也碰不到其它内核的
+# 分享 —— 列表与删除接口都强制带 provider, 这里把 provider 写死, 不接受
+# 环境变量/参数改写, 避免误删。直连回环管理 API, 不经任何子进程脚本。
+SHARE_PROVIDER = "sing-box"
+SHARE_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _share_admin():
+    """定位公共分享服务管理 API。返回 (base_url, admin_token, error)。
+
+    服务未安装（无 admin.token 且无显式 SB_SHARE_* 覆盖）时返回
+    (None, None, None) —— 没装过分享服务的机器卸载不应报错。
+    显式覆盖却配不全/指向非回环地址时返回 error: admin token 只许
+    发往本机回环，绝不外送。
+    """
+    # 只有显式给了服务地址/密钥文件却读不到密钥才算配置错误;
+    # SB_SHARE_ETC/PORT_FILE 只是发现路径覆盖，指向空目录 = 服务未装。
+    explicit = any(os.environ.get(k) for k in (
+        "SB_SHARE_BASE_URL", "SB_SHARE_ADMIN_TOKEN_FILE"))
+    etc = Path(os.environ.get("SB_SHARE_ETC") or "/etc/proxy-share-service")
+    token = (os.environ.get("SB_SHARE_ADMIN_TOKEN") or "").strip()
+    if not token:
+        token_file = Path(os.environ.get("SB_SHARE_ADMIN_TOKEN_FILE")
+                          or etc / "admin.token")
+        try:
+            token = token_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            token = ""
+    if not token:
+        if explicit:
+            return None, None, "已显式配置 SB_SHARE_* 但读不到分享服务 admin token"
+        return None, None, None
+    base = (os.environ.get("SB_SHARE_BASE_URL") or "").strip().rstrip("/")
+    if not base:
+        port = ""
+        port_file = Path(os.environ.get("SB_SHARE_PORT_FILE")
+                         or "/run/proxy-share-service/port")
+        try:
+            port = port_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+        if not port.isdigit():
+            port = ""
+            try:
+                for line in (etc / "env").read_text(encoding="utf-8").splitlines():
+                    if line.strip().startswith("SHARE_PORT="):
+                        port = line.strip().split("=", 1)[1].strip()
+            except OSError:
+                pass
+        base = f"http://127.0.0.1:{port if port.isdigit() else '9443'}"
+    m = re.match(r"^https?://(\[[^\]]+\]|[^/:]+)(:\d+)?$", base)
+    host = m.group(1).strip("[]").lower() if m else ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        return None, None, f"拒绝把分享服务 admin token 发往非回环地址: {base}"
+    return base, token, None
+
+
+def _share_request(base, token, method, path):
+    """返回 (status, parsed_json_or_None, error_or_None)。"""
+    req = urllib.request.Request(
+        base + path, method=method,
+        headers={"Authorization": "Bearer " + token})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            raw = r.read()
+            status = r.status
+    except urllib.error.HTTPError as e:
+        raw, status = e.read(), e.code
+    except (urllib.error.URLError, OSError) as e:
+        return None, None, f"连不上公共分享服务 {base}: {e}"
+    try:
+        return status, json.loads(raw.decode("utf-8")), None
+    except (ValueError, UnicodeDecodeError):
+        return status, None, None
+
+
+def revoke_own_shares():
+    """吊销 provider=sing-box 的全部公共分享。
+
+    返回 {status: absent|revoked|partial|failed, revoked, failed, error}。
+    已发出的链接指向即将卸载的节点，不吊销会活到过期并能拉到旧配置；
+    但吊销失败不该阻止卸载本身 —— 由调用方以退出码 5 如实上报。
+    """
+    base, token, err = _share_admin()
+    if err:
+        return {"status": "failed", "revoked": 0, "failed": 0, "error": err}
+    if base is None:
+        return {"status": "absent", "revoked": 0, "failed": 0, "error": None}
+    status, data, err = _share_request(
+        base, token, "GET", f"/api/v1/shares?provider={SHARE_PROVIDER}")
+    if err or status != 200 or not isinstance(data, dict) \
+            or not isinstance(data.get("shares"), list):
+        return {"status": "failed", "revoked": 0, "failed": 0,
+                "error": err or f"列分享失败: HTTP {status}"}
+    revoked = failed = 0
+    first_err = None
+    for rec in data["shares"]:
+        tok = rec.get("token", "") if isinstance(rec, dict) else ""
+        if not SHARE_TOKEN_RE.match(tok or ""):
+            failed += 1
+            first_err = first_err or "分享记录 token 形状非法，已跳过删除"
+            continue
+        st, _d, e = _share_request(
+            base, token, "DELETE",
+            f"/api/v1/shares/{tok}?provider={SHARE_PROVIDER}")
+        if e is None and st in (200, 204, 404):  # 404 = 已不在，视为已吊销
+            revoked += 1
+        else:
+            failed += 1
+            first_err = first_err or e or f"删除分享失败: HTTP {st}"
+    state = "revoked" if failed == 0 else ("partial" if revoked else "failed")
+    return {"status": state, "revoked": revoked, "failed": failed,
+            "error": first_err}
+
+
 def cmd_uninstall(env, args):
     if not getattr(args, "force", False):
         raise CliError(EXIT_USAGE, "uninstall 必须加 --force")
@@ -1279,15 +1399,32 @@ def cmd_uninstall(env, args):
         exe = shutil.which("systemctl")
         if exe and state != "unavailable":
             run([exe, "daemon-reload"], timeout=30)
+    # 分享令牌存在公共分享服务里，删目录带不走它们: purge 之前先吊销
+    # provider=sing-box 的记录（--keep-shares 显式保留，如卸载重装）。
+    if getattr(args, "keep_shares", False):
+        share = {"status": "kept", "revoked": 0, "failed": 0, "error": None}
+    else:
+        share = revoke_own_shares()
     purged = False
     if getattr(args, "purge", False):
         shutil.rmtree(env.root, ignore_errors=False)
         purged = True
     data = {"service": env.service, "service_stopped": stopped,
             "unit": str(unit), "removed_unit": removed_unit,
-            "purged": purged, "root": str(env.root)}
-    return Result(EXIT_OK, data,
-                  f"已卸载服务 {env.service}（unit 删除={removed_unit}，purge={purged}）")
+            "purged": purged, "root": str(env.root),
+            "share_provider": SHARE_PROVIDER,
+            "share_revoke_status": share["status"],
+            "shares_revoked": share["revoked"],
+            "shares_revoke_failed": share["failed"],
+            "share_revoke_error": share["error"]}
+    text = (f"已卸载服务 {env.service}（unit 删除={removed_unit}，purge={purged}，"
+            f"分享吊销={share['status']} {share['revoked']} 条）")
+    if share["error"] or share["failed"]:
+        # 卸载已完成但仍有链接活着: 绝不假成功，退出 5 让调用方处理残留
+        raise CliError(EXIT_PARTIAL,
+                       f"卸载完成，但公共分享吊销未完全成功: {share['error']}",
+                       data)
+    return Result(EXIT_OK, data, text)
 
 
 # ---------------------------------------------------------------- CLI parsing / main
@@ -1416,9 +1553,12 @@ def build_parser():
     sp.add_argument("--keepalive", type=int)
     sp.add_argument("--no-restart", action="store_true")
 
-    p = sub.add_parser("uninstall", help="停服务删 unit（需 --force；--purge 删 SB_ROOT 需 --yes）")
+    p = sub.add_parser("uninstall", help="停服务删 unit 并吊销 provider=sing-box 公共分享"
+                                         "（需 --force；--purge 删 SB_ROOT 需 --yes）")
     p.add_argument("--force", action="store_true")
     p.add_argument("--purge", action="store_true")
+    p.add_argument("--keep-shares", action="store_true",
+                   help="保留公共分享链接不吊销（如卸载重装）")
     add_yes_json(p)
     return parser
 

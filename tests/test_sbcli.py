@@ -72,10 +72,16 @@ class SbcliTest(unittest.TestCase):
             "SB_BIN": str(self.sb_bin),
             "SB_SERVICE": "sing-box",
             "SB_SYSTEMD_UNIT_DIR": str(Path(self.tmp.name) / "units"),
+            # 分享服务发现指向空目录: 本机若真装了公共分享服务,
+            # uninstall 测试也绝不能吊销真实分享
+            "SB_SHARE_ETC": str(Path(self.tmp.name) / "share-etc"),
+            "SB_SHARE_PORT_FILE": str(Path(self.tmp.name) / "share-port"),
             "PATH": str(self.fakebin) + os.pathsep + os.environ["PATH"],
         }
         # SB_CONFIG_DIR 等故意不设，验证默认派生
-        for k in ("SB_CONFIG_DIR", "SB_OUT_DIR", "SB_BACKUP_DIR"):
+        for k in ("SB_CONFIG_DIR", "SB_OUT_DIR", "SB_BACKUP_DIR",
+                  "SB_SHARE_BASE_URL", "SB_SHARE_ADMIN_TOKEN",
+                  "SB_SHARE_ADMIN_TOKEN_FILE"):
             self.env.pop(k, None)
 
     def tearDown(self):
@@ -432,11 +438,109 @@ class SbcliTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(payload["data"]["removed_unit"])
         self.assertFalse(payload["data"]["purged"])
+        # 未装公共分享服务: 吊销跳过, 不报错
+        self.assertEqual(payload["data"]["share_revoke_status"], "absent")
+        self.assertEqual(payload["data"]["shares_revoked"], 0)
         self.assertTrue(self.root.exists())
         p, payload = self.run_json("--yes", "uninstall", "--force", "--purge")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(payload["data"]["purged"])
         self.assertFalse(self.root.exists())
+
+    # ------------------------------------------------------------ uninstall 吊销分享
+    def fake_share_server(self, tokens, fail_tokens=(), list_status=200):
+        """假公共分享服务: 记录请求, list 只回给定 token, delete 可指定失败。"""
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _reply(self, status, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                seen.append(("GET", self.path, self.headers.get("Authorization")))
+                if list_status != 200:
+                    return self._reply(list_status, {"error": "boom"})
+                self._reply(200, {"shares": [{"token": t} for t in tokens]})
+
+            def do_DELETE(self):
+                seen.append(("DELETE", self.path, self.headers.get("Authorization")))
+                tok = self.path.split("/")[4].split("?")[0]
+                if tok in fail_tokens:
+                    return self._reply(500, {"error": "boom"})
+                self._reply(200, {"deleted": True})
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        env = {"SB_SHARE_BASE_URL": f"http://127.0.0.1:{server.server_address[1]}",
+               "SB_SHARE_ADMIN_TOKEN": "test-admin-token"}
+        return seen, env
+
+    def test_uninstall_revokes_only_singbox_shares(self):
+        toks = ["a" * 32, "b" * 32]
+        seen, env = self.fake_share_server(toks)
+        self.root.mkdir(parents=True)
+        p, payload = self.run_json("uninstall", "--force", extra_env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(payload["data"]["share_revoke_status"], "revoked")
+        self.assertEqual(payload["data"]["shares_revoked"], 2)
+        self.assertEqual(payload["data"]["shares_revoke_failed"], 0)
+        # 每个请求都只带 provider=sing-box 且带 admin 密钥: 碰不到 M/X 的分享
+        self.assertEqual(seen[0][0], "GET")
+        for _method, path, auth in seen:
+            self.assertIn("provider=sing-box", path)
+            self.assertEqual(auth, "Bearer test-admin-token")
+        deleted = sorted(path.split("/")[4].split("?")[0]
+                           for method, path, _a in seen if method == "DELETE")
+        self.assertEqual(deleted, toks)
+        self.assertNotIn("test-admin-token", p.stdout)  # 密钥不回显
+
+    def test_uninstall_keep_shares_skips_revocation(self):
+        seen, env = self.fake_share_server(["a" * 32])
+        p, payload = self.run_json("uninstall", "--force", "--keep-shares",
+                                   extra_env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(payload["data"]["share_revoke_status"], "kept")
+        self.assertEqual(seen, [])  # 一个请求都不发
+
+    def test_uninstall_share_revoke_partial_exit5(self):
+        seen, env = self.fake_share_server(["a" * 32, "b" * 32],
+                                           fail_tokens={"b" * 32})
+        self.root.mkdir(parents=True)
+        (self.root / "marker").write_text("x")
+        p, payload = self.run_json("--yes", "uninstall", "--force", "--purge",
+                                   extra_env=env)
+        self.assertEqual(p.returncode, 5)  # 有链接残留, 绝不假成功
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["data"]["share_revoke_status"], "partial")
+        self.assertEqual(payload["data"]["shares_revoked"], 1)
+        self.assertEqual(payload["data"]["shares_revoke_failed"], 1)
+        self.assertTrue(payload["data"]["purged"])  # 卸载本身照常完成
+        self.assertFalse(self.root.exists())
+
+    def test_uninstall_share_list_failure_exit5(self):
+        _seen, env = self.fake_share_server([], list_status=500)
+        p, payload = self.run_json("uninstall", "--force", extra_env=env)
+        self.assertEqual(p.returncode, 5)
+        self.assertEqual(payload["data"]["share_revoke_status"], "failed")
+        self.assertTrue(payload["data"]["share_revoke_error"])
+
+    def test_uninstall_share_admin_token_never_leaves_loopback(self):
+        p, payload = self.run_json(
+            "uninstall", "--force",
+            extra_env={"SB_SHARE_BASE_URL": "http://203.0.113.10:9443",
+                       "SB_SHARE_ADMIN_TOKEN": "test-admin-token"})
+        self.assertEqual(p.returncode, 5)
+        self.assertIn("非回环", payload["data"]["share_revoke_error"])
 
 
 if __name__ == "__main__":

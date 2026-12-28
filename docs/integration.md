@@ -40,8 +40,17 @@ sbcli --json config check|backup
 sbcli --json --yes config restore <name>
 sbcli --json service start|stop|restart|status
 sbcli --json endpoint list
-sbcli --json --yes uninstall --force [--purge]
+sbcli --json --yes uninstall --force [--purge] [--keep-shares]
 ```
+
+`uninstall` 与 `uninstall.sh` 一致：停服务、删 unit，并吊销公共分享服务中
+`provider=sing-box` 的全部记录（只删自己的，不停公共服务、不碰 M/X 的分享；
+`--keep-shares` 可保留，如卸载重装）。结果在 `data.share_revoke_status`
+（`absent` 未装分享服务跳过 / `revoked` / `kept` / `partial` / `failed`）与
+`shares_revoked` / `shares_revoke_failed`；吊销未完全成功时卸载照常完成但
+退出码 `5`，不假成功。分享服务定位可经 `SB_SHARE_BASE_URL` /
+`SB_SHARE_ADMIN_TOKEN` / `SB_SHARE_ADMIN_TOKEN_FILE` / `SB_SHARE_ETC` /
+`SB_SHARE_PORT_FILE` 覆盖，admin token 只发往回环地址。
 
 协议：reality / vless / vmess / trojan / shadowsocks / tuic / hysteria2 /
 anytls / naive / shadowtls / snell。节点参数：`--port --listen --tag
