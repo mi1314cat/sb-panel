@@ -1225,6 +1225,7 @@ EOF
 
 sub_start() {
     mkdir -p "$SUB_STATE_DIR"
+    sub_token >/dev/null || return 1
     gen_sub_config || return 1
     if ! sub_unit_installed; then
         sub_unit_write || {
@@ -1256,6 +1257,7 @@ sub_start() {
 # 无 systemd 时的退路。用 setsid 让它脱离当前会话, 否则面板一退出
 # 进程就被连带回收 (之前用 `&` + disown 就是踩了这个坑)。
 sub_start_ephemeral() {
+    sub_token >/dev/null || return 1
     setsid python3 "$SUB_SERVER" --port "$SUB_PORT" --token-file "$SUB_TOKEN_FILE" \
         --config-dir "$CLIENT_CONF" >"$SUB_STATE_DIR/sub.log" 2>&1 < /dev/null &
     local p=$!
