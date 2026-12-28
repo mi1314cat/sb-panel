@@ -715,6 +715,17 @@ do_uninstall() { # [--yes|--force] 免确认全删; 任何一步真失败都非�
             fi
         fi
     fi
+    # 隔离根/无 systemd 时主进程是 nohup 拉起的, 没有 unit 可停;
+    # 不先杀本根进程, 卸载删目录后它成孤儿继续占端口 (一键原文复验实锤)。
+    # systemd 托管时走下面的 systemctl stop, 直接 kill 会被 Restart 拉回。
+    if ! sb_systemd_managed; then
+        local own_pid; own_pid="$(find_sb_pid || true)"
+        if [[ "$own_pid" =~ ^[0-9]+$ ]]; then
+            kill "$own_pid" 2>/dev/null || rc=1
+            sleep 1
+            kill -0 "$own_pid" 2>/dev/null && { kill -9 "$own_pid" 2>/dev/null || rc=1; }
+        fi
+    fi
     # 三个 unit 一起删: 主服务、临时 unit、配置分发 unit。
     # 以前只删前两个, 分发服务 sb-client-sub 会留下来继续发配置。
     for s in "$SB_UNIT_NAME" "$SB_UNIT_ADHOC" "$sub_unit"; do
