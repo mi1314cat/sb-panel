@@ -514,6 +514,11 @@ find_sb_pid() { # 只认本客户端的 sing-box 进程, 避免误判其它实�
     return 1
 }
 cfg_check() { # 不再吞掉返回码
+    # check 前先迁移自愈: regen_selector 重写 90-outbounds 后, 外部片段
+    # 里可能还留着旧出站表, 跨片段 duplicate direct 不迁移必 FATAL。
+    if [[ -f "$SUB_SERVER" && -d "$CLIENT_CONF" ]]; then
+        python3 "$SUB_SERVER" --migrate --config-dir "$CLIENT_CONF" >/dev/null 2>&1 || true
+    fi
     "$CLIENT_BIN" check -D "$CLIENT_CONF" -C "$CLIENT_CONF" 2>&1
 }
 ST_SERVICE=""; ST_REASON=""; ST_CONF=""; ST_CONF_ERR=""; ST_CONF_OUT=""; ST_PID=""; ST_UNIT=""
@@ -866,7 +871,7 @@ obs=[]; eps=[]
 # ("duplicate outbound/endpoint tag"), 表现为配置检查 FATAL 而查不出原因。
 # PROXY/AUTO 是下面 selector/urltest 的保留 tag, 节点撞名只能跳过并警告,
 # 否则同样整份 FATAL。
-seen={"PROXY","AUTO"}
+seen={"PROXY","AUTO","direct"}
 def _wg_ep(o):
     peer={"address":o.get("server"),"port":o.get("server_port"),
           "public_key":o.get("peer_public_key") or o.get("public_key"),
@@ -1144,12 +1149,30 @@ gen_sub_config() { # 写一份快照, 仅供状态页显示节点数/DNS。
 import json, glob, os, sys
 confdir, out = sys.argv[1], sys.argv[2]
 m = {}
-# sing-box -C 是按顶层键覆盖, 这里用同样的语义合并
+# 与内核 -C 同语义: 数组拼接、标量首片段优先; 出站跨片段同 tag 去重
+def _merge(dst, src):
+    for k, v in src.items():
+        if k not in dst:
+            dst[k] = v
+        elif isinstance(dst[k], dict) and isinstance(v, dict):
+            _merge(dst[k], v)
+        elif isinstance(dst[k], list) and isinstance(v, list):
+            dst[k].extend(v)
 for f in sorted(glob.glob(os.path.join(confdir, "*.json"))):
     try:
-        m.update(json.load(open(f)))
+        _merge(m, json.load(open(f)))
     except Exception as e:
         sys.stderr.write("跳过 %s: %s\n" % (f, e))
+_seen = set(); _keep = []
+for _o in m.get("outbounds") or []:
+    _t = _o.get("tag") if isinstance(_o, dict) else None
+    if _t and _t in _seen:
+        continue
+    if _t:
+        _seen.add(_t)
+    _keep.append(_o)
+if _keep:
+    m["outbounds"] = _keep
 m.pop("inbounds", None)
 m.pop("experimental", None)
 if not m.get("outbounds"):
@@ -2495,6 +2518,18 @@ verify_service_alive() { # [$1=期望 PID] 验 systemd active + 进程 + mixed �
 
 do_start(){
     [[ -x "$CLIENT_BIN" ]] || { print_err "内核不存在: $CLIENT_BIN (请先 install)"; return 1; }
+    # 启动前门禁: sing-box check 不过绝不启动/重启 —— 否则坏配置把
+    # 还在跑的旧进程也弄死, 服务崩溃重启循环 (菜单 12 实机)。
+    # 先迁移自愈 (跨片段重复 direct/final 悬空等), 再 check。
+    if [[ -f "$SUB_SERVER" ]]; then
+        python3 "$SUB_SERVER" --migrate --config-dir "$CLIENT_CONF" >/dev/null 2>&1 || true
+    fi
+    if ! cfg_check >/tmp/.sbcheck.$$ 2>&1; then
+        print_err "配置检查未通过, 服务未启动 (旧进程保持不动):"
+        tail -3 /tmp/.sbcheck.$$ >&2; rm -f /tmp/.sbcheck.$$
+        return 1
+    fi
+    rm -f /tmp/.sbcheck.$$
     if ! have_systemd; then
         # 已在跑就先停掉再起, 保证新配置真正加载 (与 systemd 分支一致)
         local old; old="$(find_sb_pid || true)"
@@ -2559,6 +2594,16 @@ do_reload(){
     # 面板却一路 [OK] —— 又是静默假成功。
     local p; p="$(find_sb_pid || true)"
     [[ -n "$p" ]] || { print_err "sing-box 未运行, 无需重载 (请先启动)"; return 1; }
+    # 重载前门禁同 do_start: check 不过不杀旧进程
+    if [[ -f "$SUB_SERVER" ]]; then
+        python3 "$SUB_SERVER" --migrate --config-dir "$CLIENT_CONF" >/dev/null 2>&1 || true
+    fi
+    if ! cfg_check >/tmp/.sbcheck.$$ 2>&1; then
+        print_err "配置检查未通过, 未重载 (旧进程保持不动):"
+        tail -3 /tmp/.sbcheck.$$ >&2; rm -f /tmp/.sbcheck.$$
+        return 1
+    fi
+    rm -f /tmp/.sbcheck.$$
     if have_systemd && unit_installed && systemctl is-active --quiet "$SB_UNIT_NAME" 2>/dev/null; then
         systemctl restart "$SB_UNIT_NAME" 2>/dev/null \
             || { print_err "重载 (restart) 失败"; return 1; }

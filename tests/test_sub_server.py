@@ -89,6 +89,54 @@ class DomainResolverTest(unittest.TestCase):
         self.assertNotIn("detour", by_tag["doh-main"])
 
 
+class DuplicateDirectTest(unittest.TestCase):
+    FRAGS = {
+        "02-dns.json": DNS2,
+        "90-outbounds.json": {
+            "outbounds": [{"type": "direct", "tag": "direct"},
+                          dict(DOMAIN_NODE),
+                          {"type": "selector", "tag": "PROXY",
+                           "outbounds": ["cdn"], "default": "cdn"}],
+            "route": {"final": "PROXY",
+                      "rules": [{"ip_is_private": True,
+                                 "outbound": "direct"}]}},
+        # 外部导入片段自带 direct + 不同的 final
+        "90-pcc.json": {
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "direct", "rules": []}}}
+
+    def test_load_dedupes_direct(self):
+        cfg = load(json.loads(json.dumps(self.FRAGS)), tun=False)
+        tags = [o["tag"] for o in cfg["outbounds"]]
+        self.assertEqual(tags.count("direct"), 1)
+        self.assertEqual(cfg["route"]["final"], "PROXY")
+
+    def test_migrate_dedupes_and_unifies_final(self):
+        with tempfile.TemporaryDirectory() as root:
+            conf = os.path.join(root, "conf"); os.makedirs(conf)
+            for name, obj in self.FRAGS.items():
+                with open(os.path.join(conf, name), "w") as fh:
+                    json.dump(obj, fh)
+            ss.migrate_confdir(conf)
+            finals, direct_count = set(), 0
+            for name in os.listdir(conf):
+                if not name.endswith(".json"):
+                    continue
+                frag = json.load(open(os.path.join(conf, name)))
+                if isinstance(frag.get("route"), dict):
+                    finals.add(frag["route"].get("final"))
+                direct_count += sum(
+                    1 for o in frag.get("outbounds") or []
+                    if o.get("tag") == "direct")
+            self.assertEqual(direct_count, 1)
+            self.assertEqual(finals, {"PROXY"})
+            # 幂等
+            ss.migrate_confdir(conf)
+            cfg = json.loads(ss.load_config(conf, with_tun=False))
+            self.assertEqual(
+                [o["tag"] for o in cfg["outbounds"]].count("direct"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 

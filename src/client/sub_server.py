@@ -98,6 +98,72 @@ def _is_foreign_resolver(srv):
     return False
 
 
+def _merge_fragments(frags):
+    """按 sing-box -C 的真实语义合并片段 (CC 1.14.11 实测)。
+
+    内核合并: 数组拼接 (outbounds 跨片段累加, 同 tag 直接 FATAL
+    duplicate outbound/endpoint tag), 标量首片段优先 (后片段的
+    route.final 被忽略)。旧实现 merged.update() 是后者覆盖, 与内核
+    完全相反: 分发/迁移看到的 final 与内核实际用的不是同一个,
+    跨片段重复 direct 也看不见。深合并: dict 递归, list 拼接,
+    标量保留先出现的值。
+    """
+    merged = {}
+
+    def merge(dst, src):
+        for k, v in src.items():
+            if k not in dst:
+                dst[k] = json.loads(json.dumps(v))
+            elif isinstance(dst[k], dict) and isinstance(v, dict):
+                merge(dst[k], v)
+            elif isinstance(dst[k], list) and isinstance(v, list):
+                dst[k].extend(json.loads(json.dumps(v)))
+            # 标量冲突: 首片段优先, 与内核一致
+
+    for frag in frags:
+        if isinstance(frag, dict):
+            merge(merged, frag)
+    return merged
+
+
+def _dedupe_outbounds(merged):
+    """跨片段 outbound/endpoint 同 tag 去重, 保留首个。
+
+    典型场景: 外部导入片段 (90-pcc-*.json) 自带 direct, 聚合片段
+    90-outbounds.json 也补了 direct, 内核 -C 拼接后 duplicate tag
+    直接 FATAL。outbound 与 endpoint 共用 tag 命名空间, 一并去重。
+    返回被删掉的 tag 列表。
+    """
+    seen, removed = set(), []
+    for key in ("outbounds", "endpoints"):
+        items = merged.get(key)
+        if not isinstance(items, list):
+            continue
+        keep = []
+        for o in items:
+            tag = o.get("tag") if isinstance(o, dict) else None
+            if tag and tag in seen:
+                removed.append(tag)
+                continue
+            if tag:
+                seen.add(tag)
+            keep.append(o)
+        merged[key] = keep
+    dns = merged.get("dns")
+    if isinstance(dns, dict) and isinstance(dns.get("servers"), list):
+        seen_dns, keep = set(), []
+        for s in dns["servers"]:
+            tag = s.get("tag") if isinstance(s, dict) else None
+            if tag and tag in seen_dns:
+                removed.append(tag)
+                continue
+            if tag:
+                seen_dns.add(tag)
+            keep.append(s)
+        dns["servers"] = keep
+    return removed
+
+
 def _strip_unknown_group_fields(obs):
     """清理组出站未知字段: default 只有 selector 有, urltest 没有。
 
@@ -359,13 +425,10 @@ def migrate_confdir(confdir, sub_json=None):
         frags.append([fp, frag, json.dumps(frag, sort_keys=True)])
     if not frags:
         return None
-    merged = {}
-    for _, frag, _ in frags:
-        merged.update(frag)
+    merged = _merge_fragments([frag for _, frag, _ in frags])
     if not merged.get("outbounds"):
         return None
-    # 深拷贝再兜底, 避免 merged 与片段共享对象导致变化检测失真
-    merged = json.loads(json.dumps(merged))
+    _dedupe_outbounds(merged)
     _sanitize_outbounds(merged)
     if merged.get("outbounds") and not any(
             o.get("tag") == "direct" for o in merged["outbounds"]):
@@ -389,18 +452,37 @@ def migrate_confdir(confdir, sub_json=None):
     if route_item is not None:
         route_item[1]["route"] = merged["route"]
     if dns_item is not None:
+        # dns 同理归一到一个片段, 防 servers 跨片段拼接出重复 tag
+        for item in frags:
+            if item is not dns_item:
+                item[1].pop("dns", None)
         dns_item[1]["dns"] = merged["dns"]
-    # 每个片段各自的出站表也清未知字段 (urltest.default 等): 内核直读
-    # conf/ 时逐片段合并, 只清最后片段救不了 earlier 片段里的坏字段。
-    for _, frag, _ in frags:
-        if isinstance(frag.get("outbounds"), list):
-            _strip_unknown_group_fields(frag["outbounds"])
+    # route.final 跨片段统一: 内核标量首片段优先, 各片段 final 不一致时
+    # 实际生效的是排最前那个, 与分发/面板看到的可能不是同一个。把每个
+    # 含 route 的片段的 final/resolver 都写成统一值, 谁先谁后都一样。
+    for item in frags:
+        r = item[1].get("route")
+        if isinstance(r, dict):
+            r["final"] = merged["route"].get("final")
+            r["default_domain_resolver"] = \
+                merged["route"].get("default_domain_resolver")
+            if item is not route_item:
+                # rules 已合并进 route_item, 这里留着会被内核拼接重复
+                r.pop("rules", None)
     if out_item is not None and isinstance(merged.get("outbounds"), list):
-        # 持久化修复后的完整出站表 (含补建的 PROXY/direct 与悬空清理),
-        # 否则本机内核直读 conf 仍报 default outbound not found。
+        # 出站表跨片段归一: 内核 -C 把各片段 outbounds 拼接, 同 tag
+        # (典型 direct) 直接 FATAL duplicate。完整去重后的表只写回
+        # 最后一个出站片段, 其余片段摘掉 outbounds/endpoints,
+        # 否则本机内核直读 conf 仍拼出重复 tag。
+        for item in frags:
+            if item is not out_item:
+                item[1].pop("outbounds", None)
+                item[1].pop("endpoints", None)
         out_item[1]["outbounds"] = merged["outbounds"]
         if merged.get("endpoints"):
             out_item[1]["endpoints"] = merged["endpoints"]
+        else:
+            out_item[1].pop("endpoints", None)
     for fp, frag, before in frags:
         if json.dumps(frag, sort_keys=True) == before:
             continue
@@ -448,7 +530,7 @@ def load_config(confdir, with_tun=False, platform="desktop"):
     """
     if platform not in ("android", "desktop"):
         raise ValueError("unknown platform: %r" % (platform,))
-    merged = {}
+    frags = []
     for fn in sorted(os.listdir(confdir)):
         if not fn.endswith(".json"):
             continue
@@ -465,7 +547,11 @@ def load_config(confdir, with_tun=False, platform="desktop"):
             raise ValueError("bad config fragment %s: %s" % (fn, e))
         if not isinstance(frag, dict):
             raise ValueError("bad config fragment %s: not a JSON object" % fn)
-        merged.update(frag)
+        frags.append(frag)
+    # 与内核 -C 同语义合并 (数组拼接/标量首片段优先), 再跨片段去重:
+    # 外部片段自带 direct + 聚合片段 direct 时, 发出去不能 duplicate。
+    merged = _merge_fragments(frags)
+    _dedupe_outbounds(merged)
     # 去掉入站: 别的设备用 TUN 还是 SOCKS、监听哪个端口是它自己的事
     merged.pop("inbounds", None)
     # clash_api 的 external_ui 是本机绝对路径, 在别的设备上不存在

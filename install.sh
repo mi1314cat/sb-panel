@@ -185,7 +185,7 @@ fetch() {
 # 源码新鲜度校验: 新 install.sh 配旧源码缓存会静默装旧文件
 # (armbian 实测 sub_server.py 无 migrate_confdir)。校验不过强制重拉一次, 仍不过 die。
 verify_src() {
-    grep -q migrate_confdir "$SRC_DIR/src/client/sub_server.py" 2>/dev/null
+    grep -q _dedupe_outbounds "$SRC_DIR/src/client/sub_server.py" 2>/dev/null
 }
 force_refetch() {
     warn "源码缓存过旧, 强制重新拉取"
@@ -462,7 +462,7 @@ do_client() {
     # 为了它只有几十行、但需要能单独读单独改。
     cp -f "$SRC_DIR/src/client/sub_server.py" "$CLI_ROOT/share-state/sub_server.py" || die "分发服务复制失败"
     cmp -s "$SRC_DIR/src/client/sub_server.py" "$CLI_ROOT/share-state/sub_server.py" \
-        && grep -q migrate_confdir "$CLI_ROOT/share-state/sub_server.py" \
+        && grep -q _dedupe_outbounds "$CLI_ROOT/share-state/sub_server.py" \
         || die "分发服务文件替换校验失败 (仍是旧版), 请重新运行一键更新"
     chmod +x "$CLI_ROOT/share-state/sub_server.py" 2>/dev/null || true
     # 更新即迁移旧 conf/sub.json 补 default_domain_resolver 并校验;
