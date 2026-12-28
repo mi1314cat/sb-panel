@@ -309,3 +309,36 @@ class SelectorDefaultAutoTest(unittest.TestCase):
         by = {o["tag"]: o for o in cfg["outbounds"]}
         self.assertEqual(by["PROXY"]["default"], "AUTO")
         self.assertNotIn("override_android_vpn", cfg["route"])
+
+
+class AndroidIpv6AutoTest(unittest.TestCase):
+    def test_android_auto_excludes_ipv6_literal_keeps_manual(self):
+        frag = {"90-outbounds.json": {
+            "outbounds": [dict(DOMAIN_NODE),
+                          {"type": "hysteria2", "tag": "v6node",
+                           "server": "2001:db8::1", "server_port": 443,
+                           "password": "x",
+                           "tls": {"enabled": True, "insecure": True}},
+                          {"type": "selector", "tag": "PROXY",
+                           "outbounds": ["v6node", "cdn", "AUTO"],
+                           "default": "v6node"},
+                          {"type": "urltest", "tag": "AUTO",
+                           "outbounds": ["v6node", "cdn"],
+                           "url": "https://www.gstatic.com/generate_204",
+                           "interval": "3m"}],
+            "route": {"final": "PROXY", "rules": []}},
+            "02-dns.json": DNS2}
+        with tempfile.TemporaryDirectory() as d:
+            for name, obj in frag.items():
+                with open(os.path.join(d, name), "w") as fh:
+                    json.dump(obj, fh)
+            cfg = json.loads(ss.load_config(d, with_tun=True,
+                                            platform="android"))
+            desk = json.loads(ss.load_config(d, with_tun=True,
+                                             platform="desktop"))
+        by = {o["tag"]: o for o in cfg["outbounds"]}
+        self.assertEqual(by["AUTO"]["outbounds"], ["cdn"])
+        self.assertIn("v6node", by["PROXY"]["outbounds"])
+        self.assertEqual(by["PROXY"]["default"], "AUTO")
+        by_d = {o["tag"]: o for o in desk["outbounds"]}
+        self.assertEqual(by_d["AUTO"]["outbounds"], ["v6node", "cdn"])

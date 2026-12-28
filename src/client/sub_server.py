@@ -664,6 +664,34 @@ def load_config(confdir, with_tun=False, platform="desktop"):
         route["auto_detect_interface"] = True
         route.pop("override_android_vpn", None)
 
+        if platform == "android":
+            # 安卓与 Linux 同网络结果不同 (2026-12-28 手机日志): CDN
+            # 域名节点 available, server 为 IPv6 字面量的直连节点全部
+            # dial wlan0 i/o timeout; 同网络 Linux 分发机有 IPv6 路由
+            # 能用。节点没坏, 是手机 Wi-Fi 无 IPv6 上游。安卓分发把
+            # IPv6 字面量节点移出 urltest 自动组 (仍保留在 selector
+            # 可手动选), 避免 AUTO/默认流量落到手机不可达的节点;
+            # 若组内只剩 IPv6 节点则不删, 免得发空组。
+            import ipaddress
+            v6_tags = set()
+            for o in merged.get("outbounds") or []:
+                if not isinstance(o, dict):
+                    continue
+                try:
+                    if ipaddress.ip_address(
+                            str(o.get("server", ""))).version == 6:
+                        v6_tags.add(o.get("tag"))
+                except ValueError:
+                    pass
+            if v6_tags:
+                for o in merged.get("outbounds") or []:
+                    if isinstance(o, dict) and o.get("type") == "urltest" \
+                            and isinstance(o.get("outbounds"), list):
+                        kept = [m for m in o["outbounds"]
+                                if m not in v6_tags]
+                        if kept:
+                            o["outbounds"] = kept
+
         # ---- DNS 上游的可达性: TUN 模式下必须挑直连能通的 -------------
         #
         # 这一轮终于拿到了完整因果链, 每一环都有实测支撑。
