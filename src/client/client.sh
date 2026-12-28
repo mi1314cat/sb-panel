@@ -74,7 +74,38 @@ sb_proxy_ports() {
     printf '%s\n' "${out[@]}"
 }
 
+
+# 失效代理变量自愈: 历史遗留 http_proxy 指向已停的端口时, curl/git 全走
+# 死代理, 一键在第一步就挂 (armbian 实测)。显式设置也要验活: TCP 连不上
+# 就摘掉该变量并警告, 回落直连/探测; 连得上原样保留, 不干预用户选择。
+sb_proxy_alive() { # $1=代理URL; 解析不出 host:port 时返回 0 (不乱摘)
+    local v="$1" hostport host port
+    hostport="${v#*://}"; hostport="${hostport%%/*}"; hostport="${hostport##*@}"
+    if [[ "$hostport" == \[*\]:* ]]; then
+        host="${hostport%%]*}"; host="${host#[}"; port="${hostport##*:}"
+    elif [[ "$hostport" == *:* ]]; then
+        host="${hostport%:*}"; port="${hostport##*:}"
+    else
+        host="$hostport"; port=""
+        case "$v" in socks*) port=1080 ;; https://*) port=443 ;; *) port=80 ;; esac
+    fi
+    [[ -n "$host" && "$port" =~ ^[0-9]+$ ]] || return 0
+    timeout 2 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null
+}
+sb_proxy_sanitize() {
+    local var val
+    for var in https_proxy http_proxy all_proxy HTTPS_PROXY HTTP_PROXY ALL_PROXY; do
+        val="${!var:-}"
+        [[ -n "$val" ]] || continue
+        if ! sb_proxy_alive "$val"; then
+            print_warn "代理变量 $var=$val 连不上 (失效端口?), 已摘除, 改走直连/探测"
+            unset "$var"
+        fi
+    done
+}
+
 sb_detect_proxy() {
+    sb_proxy_sanitize
     if [[ -n "${https_proxy:-}${http_proxy:-}" ]]; then
         SB_PROXY_MODE="环境变量 ($(echo "${https_proxy:-$http_proxy}"))"
         return 0
@@ -238,14 +269,20 @@ sb_pick_proxy() { # 让用户选下载通道; 默认直连。$1 = 用途说明(�
     local pmode; pmode=$(sb_proxy_show)
     case "$pmode" in
         off)
-            unset http_proxy https_proxy all_proxy 2>/dev/null || true
+            unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY 2>/dev/null || true
             print_msg "下载通道: 强制直连 (按设置)"
             return 0 ;;
         http://*|https://*|socks5://*|socks5h://*)
-            sb_proxy_apply "$pmode"
-            print_msg "下载通道: $pmode (按设置)"
-            return 0 ;;
+            if sb_proxy_alive "$pmode"; then
+                sb_proxy_apply "$pmode"
+                print_msg "下载通道: $pmode (按设置)"
+                return 0
+            fi
+            # 固定代理已失效 (端口停了): 别拿死代理堵下载, 回落自动探测
+            print_warn "设置的下载代理 $pmode 连不上, 本次回落自动探测/直连"
+            ;;
     esac
+    sb_proxy_sanitize
     if [[ -n "${https_proxy:-}${http_proxy:-}" ]]; then
         print_msg "下载通道: 环境变量 ${https_proxy:-$http_proxy}"
         return 0

@@ -105,8 +105,39 @@ sb_proxy_apply() { # $1 = 代理地址; 空 = 直连
     fi
 }
 
+
+# 失效代理变量自愈: 历史遗留 http_proxy 指向已停的端口时, curl/git 全走
+# 死代理, 一键在第一步就挂 (armbian 实测)。显式设置也要验活: TCP 连不上
+# 就摘掉该变量并警告, 回落直连/探测; 连得上原样保留, 不干预用户选择。
+sb_proxy_alive() { # $1=代理URL; 解析不出 host:port 时返回 0 (不乱摘)
+    local v="$1" hostport host port
+    hostport="${v#*://}"; hostport="${hostport%%/*}"; hostport="${hostport##*@}"
+    if [[ "$hostport" == \[*\]:* ]]; then
+        host="${hostport%%]*}"; host="${host#[}"; port="${hostport##*:}"
+    elif [[ "$hostport" == *:* ]]; then
+        host="${hostport%:*}"; port="${hostport##*:}"
+    else
+        host="$hostport"; port=""
+        case "$v" in socks*) port=1080 ;; https://*) port=443 ;; *) port=80 ;; esac
+    fi
+    [[ -n "$host" && "$port" =~ ^[0-9]+$ ]] || return 0
+    timeout 2 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null
+}
+sb_proxy_sanitize() {
+    local var val
+    for var in https_proxy http_proxy all_proxy HTTPS_PROXY HTTP_PROXY ALL_PROXY; do
+        val="${!var:-}"
+        [[ -n "$val" ]] || continue
+        if ! sb_proxy_alive "$val"; then
+            warn "代理变量 $var=$val 连不上 (失效端口?), 已摘除, 改走直连/探测"
+            unset "$var"
+        fi
+    done
+}
+
 sb_pick_proxy() { # 安装时让用户选下载通道; 默认直连
-    # 已显式配置: 不打扰
+    sb_proxy_sanitize
+    # 已显式配置 (且验活通过): 不打扰
     if [[ -n "${https_proxy:-}${http_proxy:-}" ]]; then
         info "下载通道: 环境变量 ${https_proxy:-$http_proxy}"
         return 0
@@ -308,7 +339,19 @@ auto_update() {
     local rc=0 t0=$SECONDS
     fetch_soft || rc=$?
     case $rc in
-        10) return 10 ;;
+        10)
+            # VERSION 相同不等于文件是新的: 旧缓存/半成品会让探针恒等、
+            # 更新永不触发 (armbian 实测)。新鲜度标记不过就强制重拉修复。
+            if [[ -z "$SB_LOCAL_SRC" ]] && ! verify_src; then
+                warn "版本标记相同但源码文件过旧, 强制修复"
+                if ( force_refetch ) && verify_src; then
+                    rsync_files >/dev/null 2>&1
+                    scripts_sane && { ok "源码已修复到最新"; return 0; }
+                fi
+                warn "源码修复未完成, 保留本地版本进面板"
+                return 1
+            fi
+            return 10 ;;
         2)  warn "暂时连不上 GitHub, 这次跳过更新 (不影响使用)"; return 2 ;;
         3)  warn "获取新版时出错, 已保留本地版本"; return 1 ;;
     esac
@@ -503,6 +546,18 @@ do_client() {
         CLIENT_ROOT="$CLI_ROOT" bash /usr/local/bin/sb-client service >/dev/null 2>&1 || true
         if CLIENT_ROOT="$CLI_ROOT" bash /usr/local/bin/sb-client check >/dev/null 2>&1; then
             ok "配置检查"
+            # 更新+迁移后主服务也要重启: 只换脚本/改 conf, 运行中的
+            # sing-box 仍是旧配置 (甚至在崩溃循环), 与分发服务同理。
+            # check 已过才重启; 没在跑的不擅自拉起。
+            if command -v systemctl >/dev/null 2>&1 \
+               && systemctl is-active -q sb-client 2>/dev/null; then
+                if systemctl restart sb-client 2>/dev/null \
+                   && sleep 1 && systemctl is-active -q sb-client 2>/dev/null; then
+                    ok "客户端服务已重启 (加载新配置)"
+                else
+                    warn "客户端服务重启后未验活, 请手动: systemctl status sb-client"
+                fi
+            fi
         else
             warn "配置检查未通过 (未做任何修改), 请运行客户端面板 12 查看详情"
         fi
@@ -579,6 +634,8 @@ done
 [[ -n "$_prev" ]] && { err "--local 缺少目录参数"; exit 2; }
 export SB_LOCAL_SRC
 export SB_NONINTERACTIVE="${SB_NONINTERACTIVE:-}"
+# 失效代理变量先摘除, 否则下面 auto_update/fetch 的 git/curl 全走死代理
+sb_proxy_sanitize
 [[ "$MODE" == "0" ]] && exit 0
 
 if [[ -d /run/systemd/system ]] && systemctl is-active sing-box >/dev/null 2>&1 \

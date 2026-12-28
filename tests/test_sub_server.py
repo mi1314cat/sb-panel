@@ -261,3 +261,27 @@ class UrltestDefaultTest(unittest.TestCase):
             by = {o["tag"]: o for o in saved["outbounds"]}
             self.assertNotIn("default", by["AUTO"])
             self.assertEqual(by["PROXY"]["default"], "AUTO")
+
+class KernelCheckTest(unittest.TestCase):
+    def _fake_kernel(self, root, rc):
+        p = os.path.join(root, "sing-box")
+        with open(p, "w") as fh:
+            fh.write("#!/bin/sh\necho boom >&2\nexit %d\n" % rc)
+        os.chmod(p, 0o755)
+        return p
+
+    def test_kernel_check_ok_fail_unavailable(self):
+        with tempfile.TemporaryDirectory() as root:
+            conf = os.path.join(root, "conf"); os.makedirs(conf)
+            os.environ["SB_KERNEL_BIN"] = self._fake_kernel(root, 0)
+            try:
+                self.assertEqual(ss.kernel_check(b'{"a":1}', conf), "ok")
+                os.environ["SB_KERNEL_BIN"] = self._fake_kernel(root, 1)
+                self.assertEqual(ss.kernel_check(b'{"a":2}', conf), "fail")
+                os.environ["SB_KERNEL_BIN"] = os.path.join(root, "nope")
+                # conf/../core/sing-box 不存在且 PATH 无 sing-box 时 unavailable;
+                # 本机若装了 sing-box 则结果可能是 ok/fail, 只断言不抛异常
+                self.assertIn(ss.kernel_check(b'{"a":3}', conf),
+                              ("ok", "fail", "unavailable"))
+            finally:
+                del os.environ["SB_KERNEL_BIN"]

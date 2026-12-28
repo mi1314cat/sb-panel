@@ -13,9 +13,13 @@ DNS —— 这里只负责把配置发出去, 不做任何转发。
 """
 
 import argparse
+import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import urllib.parse as up
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +34,55 @@ SUB_PATH = "/sub/"
 # 也就是配置里没有 tun 入站, 它根本不会去启动 Android 的 VpnService。
 # 表现是节点和延迟全都正常, 也能点启动不报错, 但状态栏永远没有 VPN 图标,
 # 手机流量压根没进代理。所以给手机用必须带 tun。
+
+
+_CHECK_CACHE = {}
+
+
+def kernel_check(body, conf_dir):
+    """分发前用本机内核 check 一遍将要发出的配置, 结果只做自检头。
+
+    不拦截分发: 本机内核版本可能与手机不一致, check 误报就断供比发一份
+    手机自己会报错的配置更糟。但 curl -I 能看到 X-SB-Config-Check,
+    坏配置不再静默下发 (selector 悬空/urltest default/duplicate direct
+    那几轮都是手机端才炸)。结果按内容哈希缓存, 不每请求跑内核。
+    返回 "ok" / "fail" / "unavailable"。
+    """
+    digest = hashlib.sha256(body).hexdigest()
+    if digest in _CHECK_CACHE:
+        return _CHECK_CACHE[digest]
+    result = "unavailable"
+    cands = [os.environ.get("SB_KERNEL_BIN") or "",
+             os.path.join(conf_dir, "..", "core", "sing-box"),
+             shutil.which("sing-box") or ""]
+    kernel = next((c for c in cands if c and os.access(c, os.X_OK)), "")
+    if kernel:
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                    "wb", suffix=".json", delete=False) as fh:
+                fh.write(body)
+                tmp = fh.name
+            proc = subprocess.run([kernel, "check", "-c", tmp],
+                                  capture_output=True, timeout=10)
+            result = "ok" if proc.returncode == 0 else "fail"
+            if result == "fail":
+                tail = (proc.stderr or proc.stdout or b"").decode(
+                    "utf-8", "replace").strip().splitlines()
+                sys.stderr.write("分发配置内核 check 失败: %s\n"
+                                 % (tail[-1] if tail else "未知"))
+        except Exception:
+            result = "unavailable"
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+    if len(_CHECK_CACHE) > 32:
+        _CHECK_CACHE.clear()
+    _CHECK_CACHE[digest] = result
+    return result
 
 
 def load_token(path):
@@ -804,6 +857,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-SB-Domain-Resolver", str(_tag or "missing"))
             self.send_header("X-SB-Outbounds",
                              str(len(_cfg.get("outbounds") or [])))
+            self.send_header("X-SB-Config-Check",
+                             kernel_check(body, self.conf_dir))
         except Exception:
             pass
         self.end_headers()

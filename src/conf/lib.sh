@@ -3055,6 +3055,12 @@ sb_reload() { # 应用新配置: check 通过才重启
 }
 
 sb_restart() {
+    # 启动前门禁: 配置 check 不过绝不重启, 否则坏配置把还在跑的旧进程
+    # 也弄死进崩溃循环 (与 sb_reload / 客户端 do_start 同规则)。
+    if ! sb_check; then
+        print_error "配置校验失败, 已放弃重启 (当前运行实例未受影响)"
+        return 1
+    fi
     systemctl restart "$SB_SERVICE"
     sleep 1
     if sb_service_active; then print_ok "$SB_SERVICE 已重启 (active)"; return 0; fi
