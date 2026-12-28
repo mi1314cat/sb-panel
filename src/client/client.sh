@@ -1026,7 +1026,13 @@ else:
        # 会把前一个的 rules 整个冲掉 (实测: rules 变成 0 条, 劫持全失效)。
        # 加载顺序还会随文件名变动, 所以不能靠"放前面"解决。
        "route":{"final":"PROXY",
-                "default_domain_resolver":{"server":"doh-main"},
+                # DNS_ENABLED=0 时 02-dns.json 不存在, 还指 doh-main
+                # 就是悬空引用 (default domain resolver not found);
+                # 改指下面内嵌的 dns-direct 引导上游。1.14+ 域名
+                # 节点没有 resolver 直接 FATAL, 关防泄露也不能省。
+                "default_domain_resolver":{"server":
+                    "doh-main" if os.environ.get("DNS_ENABLED","1")=="1"
+                    else "dns-direct"},
                 "auto_detect_interface":True,
                 "rules":[
                   {"ip_is_private":True,"outbound":"direct"},
@@ -1035,6 +1041,13 @@ else:
                   {"port":[135,137,138,139,5353],"action":"reject"},
                   {"network":"udp","port":443,"action":"reject"}
                 ]}}
+if tags and os.environ.get("DNS_ENABLED","1")!="1":
+    # 只内嵌引导上游: 90 片段的 dns 会覆盖 02-dns.json 的 dns,
+    # 所以仅在 DNS 关闭 (02 不存在) 时才写, 不能无条件写。
+    cfg["dns"]={"servers":[{"type":"https","tag":"dns-direct",
+        "server":"223.5.5.5","server_port":443,"path":"/dns-query",
+        "tls":{"enabled":True,"server_name":"dns.alidns.com"}}],
+        "final":"dns-direct"}
 if eps and tags: cfg["endpoints"]=eps
 os.makedirs(os.path.dirname(ofile) or ".",exist_ok=True)
 _tmp=ofile+".tmp"

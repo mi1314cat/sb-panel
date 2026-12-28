@@ -159,6 +159,73 @@ def _sanitize_outbounds(merged):
         merged.pop("endpoints", None)
 
 
+_BOOTSTRAP_DNS = {"type": "https", "tag": "dns-direct",
+                  "server": "223.5.5.5", "server_port": 443,
+                  "path": "/dns-query",
+                  "tls": {"enabled": True, "server_name": "dns.alidns.com"}}
+
+
+def _ensure_domain_resolver(merged):
+    """兜底 route.default_domain_resolver (sing-box 1.14+ 硬要求)。
+
+    1.12 起缺失只是 deprecated 警告, 1.14.0 起移除: 出站 server 是
+    域名 (CDN/Argo 节点) 且配了多个 DNS server 时, 没有
+    domain_resolver / route.default_domain_resolver 直接 FATAL
+    "initialize outbound[N]: missing domain resolver for domain
+    server address" (CBOX 1.14.4 实测报错即此)。新版面板生成的
+    conf 自带 resolver, 但家里老版本 conf / DNS_ENABLED=0 /
+    resolver 指向已删 tag 时分发出去就是坏配置, 这一层必须兜底,
+    与 Share-Service /tun 同语义:
+      * 已有且 tag 存在 -> 尊重, 只摘 detour (引导解析不能依赖
+        还没建起来的隧道, 否则域名节点鸡生蛋死锁)
+      * 没有/悬空 -> 挑 local/hosts 或国内上游保持直连登记;
+        都没有 (含完全没有 dns) -> 补 dns-direct 引导上游
+    返回 resolver tag。"""
+    route = merged.get("route")
+    if route is None:
+        route = merged["route"] = {}
+    if not isinstance(route, dict):
+        raise ValueError("route is not a JSON object")
+    dns = merged.get("dns")
+    if dns is not None and not isinstance(dns, dict):
+        raise ValueError("dns is not a JSON object")
+    if not isinstance(dns, dict) or not dns.get("servers"):
+        merged["dns"] = {"servers": [dict(_BOOTSTRAP_DNS)],
+                         "final": "dns-direct"}
+        route["default_domain_resolver"] = {"server": "dns-direct"}
+        return "dns-direct"
+    servers = dns["servers"]
+    if not isinstance(servers, list) \
+            or not all(isinstance(x, dict) for x in servers):
+        raise ValueError("dns.servers is not a list of objects")
+    ddr = route.get("default_domain_resolver")
+    resolver = ddr.get("server") if isinstance(ddr, dict) else ddr
+    srv_tags = [x.get("tag") for x in servers]
+    if resolver not in srv_tags:
+        resolver = None
+        for x in servers:
+            if x.get("type") in ("local", "hosts") and x.get("tag"):
+                resolver = x["tag"]
+                break
+        if resolver is None:
+            for x in servers:
+                if x.get("type") in ("https", "quic", "tls", "h3",
+                                     "http", "tcp", "udp") \
+                        and x.get("tag") \
+                        and not _is_foreign_resolver(x):
+                    resolver = x["tag"]
+                    break
+        if resolver is None:
+            if "dns-direct" not in srv_tags:
+                servers.append(dict(_BOOTSTRAP_DNS))
+            resolver = "dns-direct"
+    route["default_domain_resolver"] = {"server": resolver}
+    for x in servers:
+        if x.get("tag") == resolver:
+            x.pop("detour", None)  # 引导解析必须直连
+    return resolver
+
+
 def load_config(confdir, with_tun=False, platform="desktop"):
     """实时合并 conf/ 下的所有片段。
 
@@ -210,6 +277,9 @@ def load_config(confdir, with_tun=False, platform="desktop"):
     # 已装机的老版本配置也要能发出去, 所以在这一层再兜一次底。
     if not any(o.get("tag") == "direct" for o in merged["outbounds"]):
         merged["outbounds"].insert(0, {"type": "direct", "tag": "direct"})
+
+    # 1.14+ 域名节点 resolver 兜底 (tun 与非 tun 都要, 见 helper)
+    resolver = _ensure_domain_resolver(merged)
 
     if with_tun:
         merged["inbounds"] = [tun_inbound(platform)]
@@ -331,11 +401,20 @@ def load_config(confdir, with_tun=False, platform="desktop"):
             ordered = foreign + domestic
             for srv in ordered:
                 # detour 只对需要出网的上游有意义; local/hosts 没有 dial 阶段
-                if srv.get("type") in ("https", "quic", "tls", "h3",
-                                       "http", "tcp", "udp"):
+                # 引导 resolver 保持直连: 它要解析节点域名, 不能依赖隧道
+                if srv.get("tag") == resolver:
+                    srv.pop("detour", None)
+                elif srv.get("type") in ("https", "quic", "tls", "h3",
+                                         "http", "tcp", "udp"):
                     srv["detour"] = "PROXY"
-            if ordered:
-                dns["final"] = ordered[0]["tag"]
+            # final 优先境外上游, 但不能是引导 resolver (除非只有它)
+            for srv in ordered:
+                if srv.get("tag") and srv["tag"] != resolver:
+                    dns["final"] = srv["tag"]
+                    break
+            else:
+                if ordered:
+                    dns["final"] = ordered[0]["tag"]
 
     return json.dumps(merged, ensure_ascii=False, indent=2).encode("utf-8")
 
