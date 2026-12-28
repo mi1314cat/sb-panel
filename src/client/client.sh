@@ -1392,7 +1392,7 @@ sub_status() {
     fi
     echo
     if [[ "$ST" == "运行中" ]]; then
-        printf "  ${CYAN}手机 (Android) 用这个${RESET}  ${DIM}(自带 TUN + override_android_vpn)${RESET}\n"
+        printf "  ${CYAN}手机 (Android) 用这个${RESET}  ${DIM}(自带 TUN)${RESET}\n"
         printf "    %s/tun?platform=android\n" "$(sub_url)"
         echo
         printf "  ${CYAN}电脑 (Windows/Linux/macOS) 用这个${RESET}  ${DIM}(自带 TUN, desktop 模板)${RESET}\n"

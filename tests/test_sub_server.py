@@ -174,7 +174,7 @@ class MigrateTest(unittest.TestCase):
                                             platform="android"))
             self.assertEqual(cfg["route"]["default_domain_resolver"],
                              {"server": "doh-main"})
-            self.assertTrue(cfg["route"]["override_android_vpn"])
+            self.assertNotIn("override_android_vpn", cfg["route"])
             # 幂等: 第二次不再改片段
             before = open(os.path.join(conf, "90-outbounds.json")).read()
             self.assertEqual(ss.migrate_confdir(conf), "doh-main")

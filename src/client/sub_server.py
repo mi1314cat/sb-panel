@@ -108,11 +108,10 @@ def load_token(path):
 def tun_inbound(platform="desktop"):
     """按平台生成 TUN 入站模板。
 
-    desktop (默认) 与 android 的入站本身相同, 差别在 route 侧:
-    override_android_vpn 只在 Android 上有意义 (官方: Only supported on
-    Android), 发给桌面端轻则被忽略、重则新版内核报 unknown/unsupported。
-    所以平台必须显式区分: --platform android 才写 override_android_vpn,
-    默认 desktop 绝不写 (见 load_config)。
+    desktop 与 android 入站相同。route 侧绝不写 override_android_vpn:
+    它是把**别人的** Android VPN 当上游网卡, sing-box 自己就是 VPN 时
+    写 true 会把自家 TUN 当默认接口, 内核剔除自家接口后找不到上游,
+    所有出站报 "no available network interface" (手机最新内核实测)。
     """
     if platform not in ("android", "desktop"):
         raise ValueError("unknown platform: %r" % (platform,))
@@ -637,38 +636,16 @@ def load_config(confdir, with_tun=False, platform="desktop"):
             raise ValueError("route.rules is not a list")
         _fix_rules_for_tun(route["rules"])
 
-        # 防路由回环 —— Android 上必须同时开这两个。
-        #
-        # auto_detect_interface 的官方说明是
-        #   "Only supported on Linux, Windows and macOS."
-        # 也就是说**它在 Android 上是空转的**, 而它恰恰是 Linux 上防回环
-        # 的唯一手段。结果就是 sing-box 连代理节点的出站被 Android 的
-        # VpnService 抓回 VPN -> 回到 TUN -> route.final=PROXY -> 再连代理
-        # -> 再回 TUN, 无限循环。
-        #
-        # 症状很有辨识度: VPN 图标正常出来, 但一个网页都打不开, 连接列表
-        # 里反复出现同一个失败连接然后消失。App 内的"测速"不走 TUN 路由,
-        # 所以节点延迟一切正常 —— 正是"测速能过但实际不通"的成因。
-        #
-        # override_android_vpn 的官方说明是
-        #   "Only supported on Android.
-        #    Accept Android VPN as upstream NIC when auto_detect_interface enabled."
-        # 作用是让 sing-box 把 Android 的 VPN 接口当作上游真实网卡来绑定
-        # 出站, 出站因此走物理网络而不是回灌 TUN。
-        #
-        # 注意: 这两个字段是配对的。override_android_vpn 只在
-        # auto_detect_interface 启用时才有意义, 所以两个一起设, 且
-        # auto_detect_interface 必须保持 true (它的作用是在 Android 上
-        # 作为 override_android_vpn 的前置开关)。
-        #
-        # 平台分工: android 才写 override_android_vpn; desktop (默认)
-        # 不但不写, 还要把 conf/ 里可能残留的该字段摘掉 —— 它是
-        # Android 专属字段, 发给桌面端没有意义且可能被新版内核拒绝。
+        # 防路由回环: auto_detect_interface=true 让出站绑定物理网卡
+        # (Android 上由平台接口监视器 + VpnService.protect 实现)。
+        # override_android_vpn 必须摘掉: 官方语义是"接受 Android VPN
+        # 作为上游网卡", 只适用于 sing-box 上面还套着另一个 VPN 的
+        # 场景; sing-box 自己就是 VPN 时写 true, 默认接口会指向自家
+        # TUN, 内核把自家接口从候选剔除后无上游可用, 域名节点解析、
+        # DNS detour、普通出站全部 "no available network interface"
+        # (2026-12-28 手机更新最新内核实测, 测速/网页全灭)。
         route["auto_detect_interface"] = True
-        if platform == "android":
-            route["override_android_vpn"] = True
-        else:
-            route.pop("override_android_vpn", None)
+        route.pop("override_android_vpn", None)
 
         # ---- DNS 上游的可达性: TUN 模式下必须挑直连能通的 -------------
         #
@@ -881,7 +858,7 @@ class Handler(BaseHTTPRequestHandler):
         """平台: 默认取启动参数 --platform, 单次请求可用 ?platform= 覆盖。
 
         覆盖是为了同一分发服务同时给手机和桌面发 TUN 配置; 不带参数时
-        严格按 --platform (默认 desktop, 不写 override_android_vpn)。
+        严格按 --platform; 两平台都不写 override_android_vpn。
         非法平台值返回 None, 调用方按 503 处理, 不猜。
         """
         qs = up.parse_qs(up.urlsplit(self.path).query)
@@ -925,7 +902,7 @@ def main():
     ap.add_argument("--platform", choices=("android", "desktop"),
                     default="desktop",
                     help="TUN 模板平台 (默认 desktop: 不写 "
-                         "override_android_vpn; android 才写)")
+                         "override_android_vpn 永不写)")
     ap.add_argument("--migrate", action="store_true",
                     help="只迁移旧 conf/sub.json 补 resolver 后退出")
     ap.add_argument("--sub-json", default=None,
