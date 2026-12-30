@@ -201,7 +201,9 @@ taglist=[o["tag"] for o in obs if o["tag"] not in helper]
 if not taglist:
     print("no node payloads", file=sys.stderr); sys.exit(1)
 cfg={"outbounds":obs+[
-    {"type":"selector","tag":"PROXY","outbounds":taglist,"default":taglist[0]},
+    # AUTO 必须挂进 PROXY 且为 default: 新设备无 selector 选择状态,
+    # default 落首节点时首节点一死全灭 (与客户端 regen 同口径)
+    {"type":"selector","tag":"PROXY","outbounds":["AUTO"]+taglist,"default":"AUTO"},
     {"type":"urltest","tag":"AUTO","outbounds":taglist,
      "url":"https://www.gstatic.com/generate_204","interval":"3m"}],
     "route":{"final":"PROXY"}}
@@ -307,7 +309,8 @@ for r in recs:
         return 1
     fi
     local ttl_s=0; [[ "$ttl" -gt 0 ]] && ttl_s=$((ttl * 3600))
-    rec=$(_sb_share_api create --type node --content-file "$tmp" --ttl "$ttl_s" \
+    rec=$(_sb_share_api create --type node --content-file "$tmp" \
+            --content-type "application/json; charset=utf-8" --ttl "$ttl_s" \
             --max-uses "$max_uses" --meta "{\"tag\":\"$tag\"}" 2>/dev/null)
     rm -f "$tmp"
     token=$(printf '%s' "$rec" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
@@ -698,7 +701,11 @@ share_refresh_all() {
         curh=$(_sb_share_api get --token "$tok" 2>/dev/null \
                | python3 -c 'import sys,json;print(json.load(sys.stdin).get("content_sha256",""))' 2>/dev/null)
         if [[ "$newh" != "$curh" ]]; then
-            _sb_share_api update --token "$tok" --content-file "$tmp" >/dev/null 2>&1 && n=$((n+1))
+            # 刷新时一并纠正 content_type（旧记录可能误标 text/yaml）
+            local ctype="application/json; charset=utf-8"
+            [[ "$tag" == "$SB_YAML_SHARE_TAG" ]] && ctype="text/yaml; charset=utf-8"
+            _sb_share_api update --token "$tok" --content-file "$tmp" \
+                --content-type "$ctype" >/dev/null 2>&1 && n=$((n+1))
         fi
         rm -f "$tmp"
     done < <(_sb_share_list | python3 -c '

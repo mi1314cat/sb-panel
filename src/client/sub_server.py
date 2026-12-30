@@ -48,6 +48,20 @@ def kernel_check(body, conf_dir):
     那几轮都是手机端才炸)。结果按内容哈希缓存, 不每请求跑内核。
     返回 "ok" / "fail" / "unavailable"。
     """
+    # android 变体带 override_android_vpn（Android 专属字段），本机
+    # Linux 内核 check 必报 unknown field —— 那是平台差异不是配置坏。
+    # 自检前剥离该字段验其余部分，否则响应头恒 fail 误导排查；
+    # 发出的 body 本身不改，字段由静态断言/真机验。
+    try:
+        doc = json.loads(body)
+        route = doc.get("route") if isinstance(doc, dict) else None
+        if isinstance(route, dict) and "override_android_vpn" in route:
+            route = dict(route)
+            route.pop("override_android_vpn", None)
+            doc = dict(doc, route=route)
+            body = json.dumps(doc).encode()
+    except Exception:
+        pass
     digest = hashlib.sha256(body).hexdigest()
     if digest in _CHECK_CACHE:
         return _CHECK_CACHE[digest]
@@ -380,6 +394,18 @@ def _ensure_default_outbound(merged):
             obs.append({"type": "direct", "tag": "direct"})
             pick = "direct"
     route["final"] = pick
+    # final 悬空对齐/补建后同样强制 default=AUTO(urltest 成员)，
+    # 与 final 本就有效分支一致，防新设备落到首成员死节点
+    types = {o.get("tag"): o.get("type") for o in obs
+             if isinstance(o, dict)}
+    for o in obs:
+        if isinstance(o, dict) and o.get("tag") == pick \
+                and o.get("type") == "selector":
+            auto = next((m for m in (o.get("outbounds") or [])
+                         if types.get(m) == "urltest"), None)
+            if auto:
+                o["default"] = auto
+            break
     return pick
 
 
@@ -667,7 +693,8 @@ def load_config(confdir, with_tun=False, platform="desktop"):
         route["auto_detect_interface"] = True
         if platform == "android":
             route["override_android_vpn"] = True
-            route.setdefault("default_network_strategy", "fallback")
+            # 强制 fallback：旧 conf 残留别的策略也要纠正（定版口径）
+            route["default_network_strategy"] = "fallback"
             route.setdefault("default_fallback_network_type",
                              ["cellular", "ethernet", "other"])
         else:

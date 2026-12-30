@@ -287,6 +287,8 @@ def cmd_update(a):
     body = {"provider": PROVIDER}
     if a.content_file or a.content is not None:
         body["content"] = _content_from(a)
+    if getattr(a, "content_type", None):
+        body["content_type"] = a.content_type
     if a.enabled is not None:
         body["enabled"] = (a.enabled == "true")
     if a.meta:
@@ -339,6 +341,7 @@ def main() -> int:
     p.add_argument("--token", required=True)
     p.add_argument("--content-file", default="")
     p.add_argument("--content", default=None)
+    p.add_argument("--content-type", default=None)
     p.add_argument("--enabled", default=None)
     p.add_argument("--meta", default="")
     p.add_argument("--ttl", type=int, default=None)

@@ -137,6 +137,57 @@ class DuplicateDirectTest(unittest.TestCase):
                 [o["tag"] for o in cfg["outbounds"]].count("direct"), 1)
 
 
+class LanFixTest(unittest.TestCase):
+    def test_android_fallback_forced_over_stale_strategy(self):
+        frag = out_frag({"final": "PROXY", "rules": [],
+                         "default_network_strategy": "default"})
+        with tempfile.TemporaryDirectory() as d:
+            for name, obj in {"02-dns.json": DNS2, **frag}.items():
+                with open(os.path.join(d, name), "w") as fh:
+                    json.dump(obj, fh)
+            cfg = json.loads(ss.load_config(d, with_tun=True,
+                                            platform="android"))
+        self.assertEqual(cfg["route"]["default_network_strategy"], "fallback")
+
+    def test_dangling_final_forces_default_auto(self):
+        frag = {"90-outbounds.json": {
+            "outbounds": [dict(DOMAIN_NODE),
+                          {"type": "urltest", "tag": "AUTO",
+                           "outbounds": ["cdn"]},
+                          {"type": "selector", "tag": "PROXY",
+                           "outbounds": ["cdn", "AUTO"], "default": "cdn"}],
+            "route": {"final": "GONE", "rules": []}}}
+        cfg = load({"02-dns.json": DNS2, **frag})
+        by = {o["tag"]: o for o in cfg["outbounds"]}
+        self.assertEqual(cfg["route"]["final"], "PROXY")
+        self.assertEqual(by["PROXY"]["default"], "AUTO")
+
+    def test_kernel_check_strips_android_field(self):
+        # 假内核: 配置含 override_android_vpn 就失败 (模拟 Linux 内核)
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "sing-box")
+            with open(fake, "w") as fh:
+                fh.write('#!/bin/sh\n'
+                         'grep -q override_android_vpn "$3" && exit 1\n'
+                         'exit 0\n')
+            os.chmod(fake, 0o755)
+            body = json.dumps(
+                {"route": {"override_android_vpn": True},
+                 "outbounds": [{"type": "direct", "tag": "direct"}]}
+            ).encode()
+            old = os.environ.get("SB_KERNEL_BIN")
+            os.environ["SB_KERNEL_BIN"] = fake
+            ss._CHECK_CACHE.clear()
+            try:
+                self.assertEqual(ss.kernel_check(body, d), "ok")
+            finally:
+                ss._CHECK_CACHE.clear()
+                if old is None:
+                    os.environ.pop("SB_KERNEL_BIN", None)
+                else:
+                    os.environ["SB_KERNEL_BIN"] = old
+
+
 if __name__ == "__main__":
     unittest.main()
 

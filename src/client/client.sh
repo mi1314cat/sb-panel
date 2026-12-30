@@ -1469,7 +1469,13 @@ sub_status() {
         echo
         printf "  ${DIM}地址带 token, 局域网里没有它的人拉不到。泄露了就用下面\n"
         printf "  ${DIM}「重置 token」换一个新的。${RESET}\n"
+    else
+        printf "  ${YELLOW}分发服务未启动${RESET}: 手机/电脑暂时拉不到配置。\n"
+        printf "  在本菜单选「1. 启动」开启 (默认不自动启动, 避免无意暴露)。\n"
     fi
+    echo
+    printf "  ${DIM}手机/电脑客户端内核须 ≥ 1.14 (配置为新版 DNS 格式, 旧内核起不来)。\n"
+    printf "  ${DIM}9293 为明文 HTTP, 仅限局域网使用, 切勿做端口转发到公网。${RESET}\n"
 }
 
 sub_menu() {
@@ -3198,6 +3204,11 @@ show_panel() {
     n=$(node_count)
     ui_clear
     ui_title "SB-Panel — Sing-box 客户端"
+    if [[ "$CLIENT_ROOT" == "/opt/sb-client" ]]; then
+        printf "  ${YELLOW}提示${RESET}: 正在使用旧目录 /opt/sb-client (尚未迁移)。\n"
+        printf "         重新运行一键安装命令即可迁移到 /root/catmi/sing-box-client, 配置与节点保留。\n"
+        echo
+    fi
     case "$ST_SERVICE" in
         "运行中")   ui_kv "服务状态" "${GREEN}● 运行中${RESET} (PID $ST_PID)" ;;
         "未运行")   ui_kv "服务状态" "${YELLOW}○ 未运行${RESET}" ;;
@@ -3250,6 +3261,8 @@ show_panel() {
     ui_menu 16 "客户端设置 (端口 / Web UI / 占用检测)"
     ui_menu 17 "应用配置 (重启, sing-box 无热重载)"
     ui_menu 18 "卸载客户端 (停服务/删目录/删入口)"
+    ui_menu 20 "切换节点 (PROXY 当前选择)"
+    ui_menu 21 "节点测速 (延迟)"
     ui_menu  0 "退出"
     ui_rule
     read -r -p "请输入选项: " c || { ui_clear; exit 0; }
@@ -3280,6 +3293,10 @@ show_panel() {
         17) do_reload ;;
         18) do_uninstall ;;
         19) sub_menu ;;
+        20) print_nodes; read -r -p "  输入要切换到的节点 tag (含 AUTO, 回车取消): " _tag
+            [[ -n "${_tag:-}" ]] && do_switch "$_tag" ;;
+        21) read -r -p "  输入要测速的节点 tag (回车=PROXY 当前选择): " _tag
+            do_test_delay ${_tag:+"$_tag"} ;;
         0) ui_clear; exit 0 ;;
         *) print_err "无效选项 $c" ;;
     esac

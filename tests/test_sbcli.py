@@ -74,6 +74,7 @@ class SbcliTest(unittest.TestCase):
             "SB_SYSTEMD_UNIT_DIR": str(Path(self.tmp.name) / "units"),
             # 分享服务发现指向空目录: 本机若真装了公共分享服务,
             # uninstall 测试也绝不能吊销真实分享
+            "SB_SHARE_REFRESH": "0",
             "SB_SHARE_ETC": str(Path(self.tmp.name) / "share-etc"),
             "SB_SHARE_PORT_FILE": str(Path(self.tmp.name) / "share-port"),
             "PATH": str(self.fakebin) + os.pathsep + os.environ["PATH"],
@@ -181,6 +182,39 @@ class SbcliTest(unittest.TestCase):
                                            "headers": {"Host": "example.org"}})
         client = json.loads(Path(data["client_file"]).read_text())
         self.assertTrue(client["outbounds"][0]["tls"]["insecure"])
+
+    def test_domain_is_sni_only_not_client_server(self):
+        # --domain 只作 SNI/证书域名；客户端 server 必须是公网 IP 直连，
+        # 域名（经 CDN）+ 非标端口公网连不通。隔离证书搜索走自签。
+        empty = Path(self.tmp.name) / "no-certs"
+        empty.mkdir()
+        p, payload = self.run_json(
+            "node", "add", "vless", "--port", "21022", "--tag", "vd1",
+            "--domain", "origin.example.org",
+            extra_env={"SB_CERT_SEARCH": str(empty)})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = payload["data"]
+        self.assertEqual(data["sni"], "origin.example.org")
+        self.assertNotEqual(data["server"], "origin.example.org")
+        client = json.loads(Path(data["client_file"]).read_text())
+        ob = client["outbounds"][0]
+        self.assertNotEqual(ob["server"], "origin.example.org")
+        self.assertEqual(ob["tls"]["server_name"], "origin.example.org")
+        self.assertTrue(any("仅用作 SNI" in w for w in data["warnings"]))
+
+    def test_non_tls_node_meta_has_no_placeholder_sni(self):
+        p, payload = self.run_json("node", "add", "shadowsocks",
+                                   "--port", "21023", "--tag", "ssx",
+                                   "--server", "1.2.3.4")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        meta = json.loads(Path(payload["data"]["meta_file"]).read_text())
+        self.assertEqual(meta["sni"], "")
+        p, payload = self.run_json("node", "add", "snell",
+                                   "--port", "21024", "--tag", "snx",
+                                   "--server", "1.2.3.4")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        meta = json.loads(Path(payload["data"]["meta_file"]).read_text())
+        self.assertEqual(meta["sni"], "")
 
     def test_node_add_reality_and_hysteria2_fields(self):
         p, payload = self.run_json("node", "add", "reality", "--port", "21443",
@@ -292,17 +326,21 @@ class SbcliTest(unittest.TestCase):
             self.assertTrue((self.root / "config" / f"{proto}-{proto}01.json").is_file(), proto)
             self.assertTrue((self.root / "out" / f"sb_client-{proto}01.json").is_file(), proto)
             self.assertTrue((self.root / "out" / f"sb_meta-{proto}01.json").is_file(), proto)
-        # 再跑一遍：全部重名冲突 → 全部失败退出 1（非部分成功）
+        # 再跑一遍：tag 自动避让已用（02 一套），不再重名全灭
         p, payload = self.run_json("batch", "add", "--port-start", "23000",
                                    "--server", "1.2.3.4")
-        self.assertEqual(p.returncode, 1)
-        self.assertEqual(payload["data"]["failed"], 4)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(payload["data"]["succeeded"], 4)
+        self.assertEqual([i["tag"] for i in payload["data"]["plan"]],
+                         ["reality02", "hysteria202", "anytls02",
+                          "shadowsocks02"])
 
     def test_batch_partial_exit5_and_all_requires_yes(self):
-        self.run_json("node", "add", "shadowsocks", "--port", "21001",
-                      "--tag", "shadowsocks01")
+        # anytls 带不存在的证书必失败，shadowsocks 不用证书成功 → 部分成功
         p, payload = self.run_json("batch", "add", "--select", "anytls,shadowsocks",
-                                   "--port-start", "24000", "--server", "1.2.3.4")
+                                   "--port-start", "24000", "--server", "1.2.3.4",
+                                   "--cert", "/nonexistent/cert.pem",
+                                   "--key", "/nonexistent/key.pem")
         self.assertEqual(p.returncode, 5)
         self.assertEqual(payload["data"]["succeeded"], 1)
         self.assertEqual(payload["data"]["failed"], 1)
@@ -555,7 +593,8 @@ class SbcliTest(unittest.TestCase):
             "print(json.dumps([{'token': '" + "e" * 32 + "',"
             " 'meta': {'tag': 'v1'}, 'used_count': 0, 'max_uses': 1}]))\n")
         return {"SB_SHARE_SH": str(share_sh),
-                "SB_SHARE_CLIENT": str(share_client)}
+                "SB_SHARE_CLIENT": str(share_client),
+                "SB_SHARE_REFRESH": "1"}
 
     def test_share_create_list_json_wrapper(self):
         env = self._fake_share_scripts()
@@ -638,6 +677,104 @@ class SbcliTest(unittest.TestCase):
         self.assertEqual(p.returncode, 5)
         self.assertIn("非回环", payload["data"]["share_revoke_error"])
 
+
+    # ------------------------------------------------------------ RN 6 点回归
+    def _fake_share_sh(self):
+        log = Path(self.tmp.name) / "share-calls.log"
+        script = Path(self.tmp.name) / "fake-share.sh"
+        script.write_text('#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' % log)
+        return {"SB_SHARE_REFRESH": "1", "SB_SHARE_SH": str(script)}, log
+
+    def test_add_del_share_refresh_closeout(self):
+        env, log = self._fake_share_sh()
+        p, payload = self.run_json("node", "add", "shadowsocks", "--port",
+                                   "21021", "--tag", "ss21",
+                                   "--server", "198.51.100.10", extra_env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(payload["data"]["share_refresh"]["status"], "ok")
+        # 残留文件: endpoint/share_tag 标记删节点时一并清
+        out = self.root / "out"
+        (out / "sb_endpoint-ss21.json").write_text("{}")
+        (out / "share_tag-ss21.txt").write_text("x")
+        p, payload = self.run_json("node", "del", "ss21", "--yes", extra_env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(payload["data"]["share_refresh"]["status"], "ok")
+        self.assertFalse((out / "sb_endpoint-ss21.json").exists())
+        self.assertFalse((out / "share_tag-ss21.txt").exists())
+        calls = log.read_text().splitlines()
+        self.assertEqual(calls, ["regen-aggregate", "revoke-tag ss21",
+                                 "regen-aggregate"])
+
+    def test_share_revoke_idempotent(self):
+        env, log = self._fake_share_sh()
+        for _ in range(2):
+            p, payload = self.run_json("share", "revoke", "all", extra_env=env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertTrue(payload["data"]["revoked"])
+        self.assertEqual(log.read_text().splitlines(),
+                         ["revoke-tag all", "revoke-tag all"])
+
+    def test_batch_dry_run_tag_avoids_used(self):
+        p, _ = self.run_json("node", "add", "reality", "--port", "21022",
+                             "--tag", "reality01", "--server", "198.51.100.10")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p, payload = self.run_json("batch", "add", "--select", "reality",
+                                   "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(payload["data"]["plan"][0]["tag"], "reality02")
+
+    def test_json_suffix_all_subcommands_and_capabilities(self):
+        for args in (["status"], ["capabilities"], ["node", "list"],
+                     ["batch", "list"], ["kernel", "status"],
+                     ["config", "check"], ["endpoint", "list"]):
+            p = self.run_cli(*args, "--json")
+            payload = json.loads(p.stdout)
+            self.assertIn("ok", payload, args)
+        p, payload = self.run_json("capabilities")
+        cmds = payload["data"]["commands"]
+        self.assertGreaterEqual(len(cmds), 17)
+        self.assertIn("share.revoke", cmds)
+
+    def test_find_real_cert_prefers_fullchain(self):
+        # cert.pem 叶证书无链 -> 真验签 unknown authority，必须选 fullchain
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sbcli_mod", SBCLI)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["sbcli_mod"] = mod
+        spec.loader.exec_module(mod)
+        base = Path(self.tmp.name) / "le" / "site.example.com"
+        base.mkdir(parents=True)
+        # 生成 CA + 叶证书 (issuer != subject 才算 trusted)
+        def sh(*a):
+            subprocess.run(a, check=True, capture_output=True)
+        sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+           "ec_paramgen_curve:prime256v1", "-nodes", "-days", "30",
+           "-subj", "/CN=Test CA", "-keyout", str(base / "ca.key"),
+           "-out", str(base / "ca.crt"))
+        sh("openssl", "req", "-newkey", "ec", "-pkeyopt",
+           "ec_paramgen_curve:prime256v1", "-nodes",
+           "-subj", "/CN=site.example.com", "-keyout",
+           str(base / "privkey.pem"), "-out", str(base / "leaf.csr"))
+        (base / "ext.cnf").write_text(
+            "subjectAltName=DNS:site.example.com\n")
+        sh("openssl", "x509", "-req", "-in", str(base / "leaf.csr"),
+           "-CA", str(base / "ca.crt"), "-CAkey", str(base / "ca.key"),
+           "-CAcreateserial", "-days", "30", "-out", str(base / "cert.pem"),
+           "-extfile", str(base / "ext.cnf"))
+        (base / "fullchain.pem").write_text(
+            (base / "cert.pem").read_text() + (base / "ca.crt").read_text())
+        old = os.environ.get("SB_CERT_SEARCH")
+        os.environ["SB_CERT_SEARCH"] = str(Path(self.tmp.name) / "le")
+        try:
+            found = mod.find_real_cert("site.example.com")
+        finally:
+            if old is None:
+                os.environ.pop("SB_CERT_SEARCH", None)
+            else:
+                os.environ["SB_CERT_SEARCH"] = old
+        self.assertIsNotNone(found)
+        self.assertTrue(found[0].endswith("fullchain.pem"), found)
+        self.assertEqual(found[2], "site.example.com")
 
 if __name__ == "__main__":
     unittest.main()

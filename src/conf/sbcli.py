@@ -474,6 +474,37 @@ def cmd_node_show(env, args):
     return Result(EXIT_OK, data, json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _share_refresh(env, revoke_tag=None):
+    """节点增删后收口分享：先吊销被删 tag 的单节点分享，再 regen-aggregate
+    重建聚合产物并刷新已发 all 分享内容（token 不变）。
+
+    刷新失败不回滚节点操作，但如实上报 share_refresh，绝不假成功。
+    SB_SHARE_REFRESH=0 时跳过（隔离测试/批量中间态）。
+    """
+    if os.environ.get("SB_SHARE_REFRESH", "1") == "0":
+        return {"status": "skipped"}
+    try:
+        script = _share_script(env, "share.sh", "SB_SHARE_SH")
+    except CliError as e:
+        return {"status": "failed", "error": e.message}
+    steps = []
+    if revoke_tag:
+        steps.append(["revoke-tag", revoke_tag])
+    steps.append(["regen-aggregate"])
+    for step in steps:
+        try:
+            p = subprocess.run(["bash", str(script), *step],
+                               capture_output=True, text=True, timeout=120,
+                               env=_share_env(env))
+        except Exception as e:  # noqa: BLE001
+            return {"status": "failed", "step": step[0], "error": str(e)}
+        if p.returncode != 0:
+            return {"status": "failed", "step": step[0],
+                    "exit_code": p.returncode,
+                    "error": _clean_stderr(p.stderr)}
+    return {"status": "ok"}
+
+
 def cmd_node_del(env, args):
     if not (getattr(args, "yes", False)):
         raise CliError(EXIT_USAGE, "node del 是破坏性操作，必须加 --yes（全局或子命令后）")
@@ -483,17 +514,24 @@ def cmd_node_del(env, args):
     cfg_file = Path(n["file"])
     client = env.out_dir / f"sb_client-{args.tag}.json"
     meta = env.out_dir / f"sb_meta-{args.tag}.json"
+    endpoint = env.out_dir / f"sb_endpoint-{args.tag}.json"
+    share_tag = env.out_dir / f"share_tag-{args.tag}.txt"
 
     def do_delete():
         # 同文件可能含内层 inbound（如 shadowtls），整文件即该节点，整体删除
         cfg_file.unlink(missing_ok=True)
         client.unlink(missing_ok=True)
         meta.unlink(missing_ok=True)
+        endpoint.unlink(missing_ok=True)
+        share_tag.unlink(missing_ok=True)
         return {"deleted": args.tag, "config_file": str(cfg_file)}
 
-    data, svc = transact(env, do_delete, extra_paths=[client, meta],
+    data, svc = transact(env, do_delete,
+                         extra_paths=[client, meta, endpoint, share_tag],
                          no_restart=getattr(args, "no_restart", False))
     data.update(svc)
+    # 收口：吊销该 tag 单节点分享 + 刷新 all 分享，否则已发链接继续发死节点
+    data["share_refresh"] = _share_refresh(env, revoke_tag=args.tag)
     return Result(EXIT_OK, data, f"已删除节点 {args.tag}（{cfg_file}）")
 
 
@@ -512,13 +550,26 @@ def _valid_domain(value):
 def cmd_capabilities(env, args):
     cmds = {
         "status": {"supported": True},
+        "service.status": {"supported": True},
+        "service.start": {"supported": True},
+        "service.stop": {"supported": True},
+        "service.restart": {"supported": True},
         "node.list": {"supported": True},
+        "node.show": {"supported": True},
         "node.add": {"supported": True},
         "node.del": {"supported": True},
+        "batch.list": {"supported": True},
+        "batch.add": {"supported": True},
+        "kernel.status": {"supported": True},
+        "config.check": {"supported": True},
+        "config.backup": {"supported": True},
+        "endpoint.list": {"supported": True},
         "share.create": {"supported": True,
                          "note": "包 conf/share.sh create/create-all，JSON 信封输出"},
         "share.list": {"supported": True,
                        "note": "包 conf/share_client.py list（provider=sing-box）"},
+        "share.revoke": {"supported": True,
+                         "note": "按 tag 吊销分享（幂等，无记录也成功）"},
         "server.node.set-endpoint": {
             "supported": True,
             "note": "只改客户端产物/meta 的 server/sni/port（Argo 隧道域名），"
@@ -695,6 +746,92 @@ def cert_fingerprint(cert_path):
     return m.group(1).upper() if m else None
 
 
+
+# ---- 真证书自动发现：无域名建 TLS 节点优先用本机已有真证书，
+# 禁止静默 example.com 占位自签；无真证书才自签并显式警告。
+def _cert_info(path):
+    exe = shutil.which("openssl")
+    if not exe: return None
+    r = run([exe, "x509", "-in", str(path), "-noout", "-subject", "-issuer",
+             "-enddate", "-ext", "subjectAltName"], timeout=10)
+    if r.returncode != 0:
+        r = run([exe, "x509", "-in", str(path), "-noout", "-subject",
+                 "-issuer", "-enddate"], timeout=10)
+        if r.returncode != 0: return None
+    subj = re.search(r"subject=(.*)", r.stdout); iss = re.search(r"issuer=(.*)", r.stdout)
+    sans = [d.lower() for d in re.findall(r"DNS:([A-Za-z0-9.*-]+)", r.stdout)]
+    domains = [d for d in sans if not d.startswith("*.") and not d.endswith(".invalid")
+               and d != "example.com"]
+    exp = None
+    m = re.search(r"notAfter=(.*)", r.stdout)
+    if m:
+        try: exp = datetime.strptime(m.group(1).strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+        except Exception: pass
+    trusted = bool(subj and iss and subj.group(1).strip() != iss.group(1).strip()
+                   and domains and (exp is None or exp > datetime.now(timezone.utc)))
+    return {"sans": sans, "domains": domains, "trusted": trusted, "expires": exp}
+
+def _pair_key(cert):
+    d, base = Path(cert).parent, Path(cert).name
+    stem = re.sub(r"\.(crt|pem|cer)$", "", base)
+    for cand in (d/"privkey.pem", d/(stem+".key"), d/"key.pem",
+                 d/(stem.replace("fullchain","privkey")+".pem"),
+                 d/(stem.replace("cert","key")+".pem")):
+        if cand != Path(cert) and cand.is_file(): return cand
+    return None
+
+def find_real_cert(domain=""):
+    """扫 letsencrypt/acme/catmi 真证书。返回 (cert,key,sni) 或 None。
+    SB_CERT_SEARCH（冒号分隔）可覆盖搜索根（测试隔离用）。"""
+    import glob as _glob
+    roots = [x for x in os.environ.get("SB_CERT_SEARCH", "").split(":") if x] or \
+        ["/etc/letsencrypt/live", "/root/.acme.sh", str(Path.home()/".acme.sh"),
+         "/root/catmi"]
+    pats = ("*/fullchain.pem", "*/cert.pem", "*/*.crt", "*/*.cer",
+            "*/*/*.crt", "*/*/fullchain.pem", "*.crt", "*.pem")
+    seen, cands = set(), []
+    for root in roots:
+        if not Path(root).is_dir(): continue
+        for pat in pats:
+            for f in sorted(_glob.glob(str(Path(root)/pat)))[:300]:
+                if re.search(r"(privkey|[-_.]key\b|key[-_.])", Path(f).name, re.I): continue
+                rp = os.path.realpath(f)
+                if rp in seen: continue
+                seen.add(rp)
+                info = _cert_info(f)
+                if not info or not info["trusted"]: continue
+                key = _pair_key(f)
+                if not key: continue
+                if domain:
+                    if not (domain in info["sans"] or any(
+                            d.startswith("*.") and domain.endswith(d[1:])
+                            for d in info["sans"])): continue
+                    sni = domain
+                else:
+                    sni = info["domains"][0]
+                catmi_score = 1 if "/catmi/" in f else 0
+                # 必须优先 fullchain: cert.pem 只有叶证书, 客户端真验签
+                # 会报 unknown authority (2026-12-30 RN 实测踩坑)
+                chain_score = 2 if "fullchain" in Path(f).name else \
+                    (1 if "chain" in Path(f).name else 0)
+                cands.append((chain_score, catmi_score,
+                              info["expires"] is not None, f, str(key), sni))
+    if not cands: return None
+    cands.sort(key=lambda x: (x[0], x[1], x[2]))
+    _c, _s, _h, cert, key, sni = cands[-1]
+    return cert, key, sni
+
+def install_real_cert(env, cert, key, sni):
+    """复制真证书到 $SB_ROOT/certs/real-<sni>.crt/.key（内核可读，
+    源路径记 .src 供续期 hook 定位）。"""
+    cert_dir = env.root / "certs"; cert_dir.mkdir(parents=True, exist_ok=True)
+    crt = cert_dir / f"real-{sni}.crt"; k = cert_dir / f"real-{sni}.key"
+    for src, dst, mode in ((cert, crt, 0o644), (key, k, 0o600)):
+        tmp = dst.with_suffix(dst.suffix + ".tmp")
+        shutil.copyfile(src, tmp); os.chmod(tmp, mode); os.replace(tmp, dst)
+    (cert_dir / f"real-{sni}.src").write_text(f"{cert}\n{key}\n")
+    return crt, k
+
 def gen_self_signed(env, tag, sni):
     """openssl 生成 EC 自签证书到 SB_ROOT/certs/<tag>.crt/.key。"""
     exe = shutil.which("openssl")
@@ -775,13 +912,30 @@ def build_node(env, proto, args):
         port = pick_port(ports)
     listen = getattr(args, "listen", None) or "::"
     domain = getattr(args, "domain", None)
-    sni = getattr(args, "sni", None) or domain or (
-        "www.microsoft.com" if proto in ("reality", "shadowtls") else "example.com")
-    server = getattr(args, "server", None) or domain or detect_public_ipv4() or "127.0.0.1"
+    # SNI 默认值：Reality/ShadowTLS 借真实站点；TLS 协议的 example.com
+    # 只是无真证书自签时的兜底（insecure=true + 显式警告，真证书发现
+    # 会覆盖为证书域名）；无 TLS 的协议（SS/Snell）没有 SNI 概念，
+    # 绝不写 example.com 占位进 meta/产物误导分享与校验。
+    if proto in ("reality", "shadowtls"):
+        _default_sni = "www.microsoft.com"
+    elif meta_info["tls"] == "tls":
+        _default_sni = "example.com"
+    else:
+        _default_sni = ""
+    sni = getattr(args, "sni", None) or domain or _default_sni
+    # --domain 只作 SNI/证书域名，绝不当客户端连接地址：域名（尤其经
+    # Cloudflare 代理）+ 非标端口公网连不通。连接地址默认公网 IP 直连，
+    # 要走 CDN/隧道域名须显式 --server <域名> --port 443 或 set-endpoint。
+    server = getattr(args, "server", None) or detect_public_ipv4() or "127.0.0.1"
     username = getattr(args, "username", None) or "user"
     uid = getattr(args, "uuid", None) or str(uuid_mod.uuid4())
     password = getattr(args, "password", None) or gen_password()
     warnings = []
+    if domain and not getattr(args, "server", None):
+        warnings.append(
+            f"--domain {domain} 仅用作 SNI/证书域名，客户端 server 已填"
+            f"公网地址 {server} 直连（域名+非标端口经 CDN 不通）；"
+            "走 CDN/隧道请显式 --server <域名> --port 443 或 set-endpoint")
     if server == "127.0.0.1" and not getattr(args, "server", None):
         warnings.append("未能探测公网地址，客户端配置 server 暂填 127.0.0.1，请用 --server 指定服务器地址后重建")
 
@@ -790,6 +944,7 @@ def build_node(env, proto, args):
     if bool(cert_arg) != bool(key_arg):
         raise CliError(EXIT_USAGE, "--cert 与 --key 必须同时提供")
     tls_mode, cert_path, key_path = "none", None, None
+    _src_c = _src_k = None
     if meta_info["tls"] == "tls":
         if cert_arg:
             if not Path(cert_arg).is_file():
@@ -797,11 +952,30 @@ def build_node(env, proto, args):
             if not Path(key_arg).is_file():
                 raise CliError(EXIT_NOT_FOUND, f"私钥文件不存在: {key_arg}")
             tls_mode, cert_path, key_path = "provided", str(cert_arg), str(key_arg)
+            if not (getattr(args, "sni", None) or domain):
+                # 未给 SNI/domain 时从证书 SAN 取，避免占位 SNI 与证书
+                # 不匹配导致 insecure=false 下客户端校验必失败。
+                _info = _cert_info(cert_arg)
+                if _info and _info["domains"]:
+                    sni = _info["domains"][0]
+                    warnings.append(f"SNI 已自动取证书域名 {sni}")
+        elif not getattr(args, "self_signed", False) and \
+                (found := find_real_cert(domain or "")):
+            # 无 cert 且未显式自签：自动选本机真证书域名，正常校验
+            _src_c, _src_k, sni = found
+            tls_mode = "real-cert"
+            cert_path = str(env.root / "certs" / f"real-{sni}.crt")
+            key_path = str(env.root / "certs" / f"real-{sni}.key")
+            warnings.append(f"已自动使用本机真证书 {sni}（SNI 同步为该域名）")
         else:
-            # 无 cert 默认自签（--self-signed 显式指定亦然）
+            # 无真证书（或显式 --self-signed）才自签，并显式警告
             tls_mode = "self-signed"
             cert_path = str(env.root / "certs" / f"{tag}.crt")
             key_path = str(env.root / "certs" / f"{tag}.key")
+            warnings.append(
+                f"警告：本机未找到可用真证书，已自签证书（SNI={sni}），"
+                "客户端将跳过证书校验（insecure）；请申请真证书后重建，"
+                "不要长期使用占位/自签。")
     elif cert_arg:
         warnings.append(f"协议 {proto} 不使用 --cert/--key，已忽略")
     insecure = tls_mode == "self-signed"
@@ -980,13 +1154,14 @@ def build_node(env, proto, args):
     }
     return {"tag": tag, "proto": proto, "port": port, "inbounds": inbounds,
             "outbounds": outbounds, "meta": meta, "cfg_file": cfg_file,
-            "client_file": client_file, "meta_file": meta_file, "tls_mode": tls_mode}
+            "client_file": client_file, "meta_file": meta_file, "tls_mode": tls_mode,
+            "real_cert_src": (_src_c, _src_k) if tls_mode == "real-cert" else None}
 
 
 def add_node(env, proto, args):
     spec = build_node(env, proto, args)
     extra = [spec["client_file"], spec["meta_file"]]
-    if spec["tls_mode"] == "self-signed":
+    if spec["tls_mode"] in ("self-signed", "real-cert"):
         extra += [Path(spec["meta"]["tls"]["cert"]), Path(spec["meta"]["tls"]["key"])]
 
     def do_write():
@@ -996,6 +1171,11 @@ def add_node(env, proto, args):
             if proto == "naive":  # 内嵌 PEM pin（naive 客户端无 insecure）
                 pem = crt.read_text(encoding="utf-8").strip().splitlines()
                 spec["outbounds"][0]["tls"]["certificate"] = pem
+        elif spec["tls_mode"] == "real-cert" and spec.get("real_cert_src"):
+            crt, _key = install_real_cert(env, spec["real_cert_src"][0],
+                                          spec["real_cert_src"][1],
+                                          spec["meta"]["sni"])
+            spec["meta"]["tls"]["cert_sha256"] = cert_fingerprint(crt)
         elif spec["meta"]["tls"]["cert"]:
             spec["meta"]["tls"]["cert_sha256"] = cert_fingerprint(spec["meta"]["tls"]["cert"])
         write_json(spec["cfg_file"], {"inbounds": spec["inbounds"]})
@@ -1016,6 +1196,8 @@ def add_node(env, proto, args):
 
 def cmd_node_add(env, args):
     data = add_node(env, args.proto, args)
+    # 收口：刷新聚合产物与已发 all 分享，否则新节点进不了已有链接
+    data["share_refresh"] = _share_refresh(env)
     text = (f"已添加 {data['proto']} 节点 {data['tag']} {data['server']}:{data['port']}\n"
             f"config={data['config_file']}\nclient={data['client_file']}\nmeta={data['meta_file']}\n"
             f"credentials={json.dumps(data['credentials'], ensure_ascii=False)}")
@@ -1068,8 +1250,8 @@ def cmd_batch_add(env, args):
     if bool(getattr(args, "cert", None)) != bool(getattr(args, "key", None)):
         raise CliError(EXIT_USAGE, "--cert 与 --key 必须同时提供")
 
-    _tags, used_ports = used_tags_ports(env)
-    planned_ports, plan = [], []
+    used_tags, used_ports = used_tags_ports(env)
+    planned_ports, planned_tags, plan = [], set(), []
     next_port = getattr(args, "port_start", None)
     if next_port is not None and not (1 <= int(next_port) <= 65535):
         raise CliError(EXIT_USAGE, f"非法 --port-start: {next_port}")
@@ -1084,7 +1266,13 @@ def cmd_batch_add(env, args):
         else:
             port = pick_port(used_ports, planned_ports)
         planned_ports.append(port)
-        plan.append({"proto": proto, "tag": f"{proto}01", "port": port,
+        # tag 避开已用/已规划：恒 proto01 会与现存节点必冲突（dry-run 也一样）
+        seq = 1
+        while f"{proto}{seq:02d}" in used_tags or f"{proto}{seq:02d}" in planned_tags:
+            seq += 1
+        tag = f"{proto}{seq:02d}"
+        planned_tags.add(tag)
+        plan.append({"proto": proto, "tag": tag, "port": port,
                      "exposure": PROTOCOLS[proto]["exposure"],
                      "risk": PROTOCOLS[proto]["risk"],
                      "recommended": PROTOCOLS[proto]["recommended"]})
@@ -1118,8 +1306,11 @@ def cmd_batch_add(env, args):
                             "ok": False, "code": e.code, "error": e.message, "data": e.data})
             log(f"batch: {item['proto']} 失败 code={e.code}: {e.message}")
     ok_n = sum(1 for r in results if r["ok"])
+    # 收口只做一次：逐节点刷新会反复重建聚合/打分享服务
+    refresh = _share_refresh(env) if ok_n else {"status": "skipped"}
     data = {"dry_run": False, "mode": mode, "plan": plan, "results": results,
-            "succeeded": ok_n, "failed": len(results) - ok_n}
+            "succeeded": ok_n, "failed": len(results) - ok_n,
+            "share_refresh": refresh}
     lines = [f"{r['proto']}\t{r['tag']}\tport={r['port']}\t"
              + ("ok" if r["ok"] else f"FAIL code={r['code']}: {r['error']}") for r in results]
     if ok_n == len(results):
@@ -1693,6 +1884,27 @@ def cmd_share_list(env, args):
     return Result(EXIT_OK, data, "\n".join(lines))
 
 
+def cmd_share_revoke(env, args):
+    """按 tag 吊销分享（幂等）：无记录也成功，重复调用结果一致。"""
+    tag = getattr(args, "tag", None) or ""
+    if not TAG_RE.match(tag):
+        raise CliError(EXIT_USAGE, "share revoke 需要 <tag>")
+    script = _share_script(env, "share.sh", "SB_SHARE_SH")
+    try:
+        p = subprocess.run(["bash", str(script), "revoke-tag", tag],
+                           capture_output=True, text=True, timeout=120,
+                           env=_share_env(env))
+    except subprocess.TimeoutExpired:
+        raise CliError(EXIT_FAIL, "share.sh revoke-tag 超时（120s）")
+    if p.returncode != 0:
+        raise CliError(EXIT_FAIL,
+                       "吊销分享失败: " + (_clean_stderr(p.stderr)
+                                            or f"share.sh exit {p.returncode}"))
+    (env.out_dir / f"share_tag-{tag}.txt").unlink(missing_ok=True)
+    data = {"tag": tag, "revoked": True, "provider": SHARE_PROVIDER}
+    return Result(EXIT_OK, data, f"已吊销 tag={tag} 的分享（无记录时为空操作）")
+
+
 def cmd_uninstall(env, args):
     if not getattr(args, "force", False):
         raise CliError(EXIT_USAGE, "uninstall 必须加 --force")
@@ -1766,17 +1978,23 @@ def build_parser():
     parser.add_argument("--yes", action="store_true", help="确认破坏性操作")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
-    sub.add_parser("status", help="服务/内核/节点总状态（服务未 active 退出 1）")
-    sub.add_parser("capabilities", help="机器接口能力表（含 share/set-endpoint）")
+    sp = sub.add_parser("status", help="服务/内核/节点总状态（服务未 active 退出 1）")
+    add_yes_json(sp)
+    sp = sub.add_parser("capabilities", help="机器接口能力表（含 share/set-endpoint）")
+    add_yes_json(sp)
 
     p = sub.add_parser("service", help="systemd 服务管理")
-    p.add_argument("action", choices=["status", "start", "stop", "restart"])
+    p.add_argument("action", choices=["status", "start", "stop", "restart"],
+                   help="status 查看 / start 启动 / stop 停止 / restart 重启")
+    add_yes_json(p)
 
     p = sub.add_parser("node", help="节点管理")
     nsub = p.add_subparsers(dest="node_action", metavar="ACTION")
-    nsub.add_parser("list", help="列出节点")
+    sp = nsub.add_parser("list", help="列出节点")
+    add_yes_json(sp)
     sp = nsub.add_parser("show", help="查看节点")
     sp.add_argument("tag")
+    add_yes_json(sp)
     sp = nsub.add_parser("del", help="删除节点（需 --yes）")
     sp.add_argument("tag")
     sp.add_argument("--no-restart", action="store_true")
@@ -1817,6 +2035,7 @@ def build_parser():
     sp.add_argument("--disable-chrome-parrot", action="store_true",
                     help="hysteria2 客户端禁用 Chrome QUIC 指纹 parrot（1.14+）")
     sp.add_argument("--no-restart", action="store_true", help="写配置但不重启服务")
+    add_yes_json(sp)
     sp = nsub.add_parser("set-endpoint",
                          help="改客户端端点到隧道域名（Argo attach；只改产物不改监听）")
     sp.add_argument("tag", nargs="?", help="节点 tag（或用 --name）")
@@ -1840,10 +2059,14 @@ def build_parser():
     sp = ssub.add_parser("list", help="列出 provider=sing-box 的分享")
     sp.add_argument("--type", help="按 type 过滤（node/config）")
     add_yes_json(sp)
+    sp = ssub.add_parser("revoke", help="按 tag 吊销分享（幂等）")
+    sp.add_argument("tag")
+    add_yes_json(sp)
 
     p = sub.add_parser("batch", help="批量生成")
     bsub = p.add_subparsers(dest="batch_action", metavar="ACTION")
-    bsub.add_parser("list", help="协议元数据（exposure/risk/recommended）")
+    sp = bsub.add_parser("list", help="协议元数据（exposure/risk/recommended）")
+    add_yes_json(sp)
     sp = bsub.add_parser("add", help="批量添加（默认 --recommended）")
     sp.add_argument("--select", help="逗号分隔协议，如 reality,hysteria2")
     sp.add_argument("--recommended", action="store_true",
@@ -1862,17 +2085,23 @@ def build_parser():
 
     p = sub.add_parser("kernel", help="sing-box 内核管理")
     ksub = p.add_subparsers(dest="kernel_action", metavar="ACTION")
-    ksub.add_parser("status")
+    sp = ksub.add_parser("status", help="内核版本与路径")
+    add_yes_json(sp)
     sp = ksub.add_parser("install", help="安装指定/最新版（官方 GitHub release）")
     sp.add_argument("--version", help="如 1.14.2（缺省最新）")
-    ksub.add_parser("update", help="更新到最新版")
-    ksub.add_parser("rollback", help="回滚到 backup/kernel-prev")
+    add_yes_json(sp)
+    sp = ksub.add_parser("update", help="更新到最新版")
+    add_yes_json(sp)
+    sp = ksub.add_parser("rollback", help="回滚到 backup/kernel-prev")
+    add_yes_json(sp)
 
     p = sub.add_parser("config", help="配置校验/备份/恢复")
     csub = p.add_subparsers(dest="config_action", metavar="ACTION")
-    csub.add_parser("check")
-    sp = csub.add_parser("backup")
+    sp = csub.add_parser("check", help="校验全部配置片段")
+    add_yes_json(sp)
+    sp = csub.add_parser("backup", help="备份配置到 SB_BACKUP_DIR")
     sp.add_argument("--name")
+    add_yes_json(sp)
     sp = csub.add_parser("restore", help="恢复备份（需 --yes）")
     sp.add_argument("name", help="SB_BACKUP_DIR 下的备份名或路径")
     sp.add_argument("--no-restart", action="store_true")
@@ -1880,8 +2109,9 @@ def build_parser():
 
     p = sub.add_parser("endpoint", help="endpoint 管理（wireguard）")
     esub = p.add_subparsers(dest="endpoint_action", metavar="ACTION")
-    esub.add_parser("list")
-    sp = esub.add_parser("add")
+    sp = esub.add_parser("list", help="列出 endpoint")
+    add_yes_json(sp)
+    sp = esub.add_parser("add", help="添加 endpoint（wireguard）")
     sp.add_argument("kind", choices=["wireguard"])
     sp.add_argument("--tag")
     sp.add_argument("--private-key-env", metavar="VAR",
@@ -1895,6 +2125,7 @@ def build_parser():
     sp.add_argument("--mtu", type=int)
     sp.add_argument("--keepalive", type=int)
     sp.add_argument("--no-restart", action="store_true")
+    add_yes_json(sp)
 
     p = sub.add_parser("uninstall", help="停服务删 unit 并吊销 provider=sing-box 公共分享"
                                          "（需 --force；--purge 删 SB_ROOT 需 --yes）")
@@ -1917,7 +2148,9 @@ def dispatch(env, args):
             return cmd_share_create(env, args)
         if args.share_action == "list":
             return cmd_share_list(env, args)
-        raise CliError(EXIT_USAGE, "share 需要子命令 create|create-all|list")
+        if args.share_action == "revoke":
+            return cmd_share_revoke(env, args)
+        raise CliError(EXIT_USAGE, "share 需要子命令 create|create-all|list|revoke")
     if cmd == "service":
         return cmd_service(env, args)
     if cmd == "node":
