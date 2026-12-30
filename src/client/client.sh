@@ -416,7 +416,7 @@ usage() {
   list                  列出节点
   del <tag>             删除节点 (成功后自动应用生效)
   update                更新全部订阅 (全失败退出 1, 部分失败退出 5)
-  switch <tag>          通过 Clash API 把 PROXY 切到 <tag> (含 AUTO/分组)
+  switch <tag>          通过 Clash API 切到 <tag> (节点/分组/AUTO, 分组内节点自动逐级切换)
   test [tag]            通过 Clash delay API 测延迟 (默认 PROXY 当前选择)
   start|stop|restart|reload
   status [--json]       查看状态 (服务未运行退出 1; --json 输出 JSON)
@@ -2809,30 +2809,25 @@ _url_encode() { # $1=tag -> URL 路径段编码
     fi
 }
 
-do_switch() { # switch <tag>: Clash API PUT /proxies/PROXY {"name": tag}
+do_switch() { # switch <tag>: 按 selector 层级逐级 PUT (PROXY->组->节点)
+    # 分组时 PROXY 只放组 (如 SB) + AUTO, 节点在组里: 直接 PUT PROXY=节点
+    # 会被内核拒 (HTTP 400 not found)。正确顺序是先 PUT 组=节点, 再
+    # PUT PROXY=组。平铺时节点直属 PROXY, 一步到位。组名不硬编码:
+    # 先 GET /proxies 看真实层级再决定路径, 分发/聚合配置命名不同也能切。
     if (( $# != 1 )) || [[ -z "${1:-}" ]]; then
         print_err "用法: client.sh switch <tag>"
         return 2
     fi
     local tag="$1"
     _clash_api_setup || return 1
-    local body tmp code
-    if command -v jq >/dev/null 2>&1; then
-        body=$(jq -cn --arg name "$tag" '{name:$name}')
-    else
-        body=$(python3 -c 'import json,sys; print(json.dumps({"name":sys.argv[1]}))' "$tag")
-    fi
+    local tmp code plan prc root="" sel name body enc steps=0 done_steps=0
     tmp=$(mktemp) || return 1
-    code=$(curl -sS --noproxy '*' -m 5 -X PUT \
-               -H "Content-Type: application/json" \
+    code=$(curl -sS --noproxy '*' -m 5 \
                ${CLASH_AUTH[@]+"${CLASH_AUTH[@]}"} \
-               -d "$body" -o "$tmp" -w '%{http_code}' \
-               "$CLASH_API_BASE/proxies/PROXY" 2>/dev/null) || code="000"
+               -o "$tmp" -w '%{http_code}' \
+               "$CLASH_API_BASE/proxies" 2>/dev/null) || code="000"
     case "$code" in
-        200|204)
-            rm -f "$tmp"
-            print_ok "PROXY 已切换到 $tag"
-            return 0 ;;
+        200) ;;
         000)
             rm -f "$tmp"
             print_err "Clash API 不可用: 连不上 $CLASH_API_BASE (服务未运行或 Clash API 未启用), 未切换"
@@ -2841,15 +2836,112 @@ do_switch() { # switch <tag>: Clash API PUT /proxies/PROXY {"name": tag}
             rm -f "$tmp"
             print_err "Clash API 鉴权失败 (HTTP $code): secret 不对, 未切换"
             return 1 ;;
-        404)
-            rm -f "$tmp"
-            print_err "切换失败 (HTTP 404): $tag 不在 PROXY selector 可选范围内 (可选的是分组/AUTO, 平铺时才是节点名)"
-            return 1 ;;
         *)
-            print_err "切换失败 (HTTP $code): $(head -c 200 "$tmp" 2>/dev/null)"
+            print_err "切换失败: 读取 Clash API 分组失败 (HTTP $code): $(head -c 200 "$tmp" 2>/dev/null)"
             rm -f "$tmp"
             return 1 ;;
     esac
+    # 输出: 首行 ROOT<TAB><顶层selector>, 其后每行 <selector><TAB><要选的名字>,
+    # 从最内层往外排 (先切组内节点, 最后切顶层)。
+    plan=$(python3 - "$tmp" "$tag" <<'PYSW'
+import json, sys
+from collections import deque
+try:
+    proxies = json.load(open(sys.argv[1])).get("proxies") or {}
+except Exception:
+    sys.exit(5)
+tag = sys.argv[2]
+def is_sel(n):
+    return str((proxies.get(n) or {}).get("type") or "").lower() == "selector"
+def members(n):
+    return [str(x) for x in ((proxies.get(n) or {}).get("all") or [])]
+selectors = [n for n in proxies if is_sel(n)]
+if not selectors:
+    sys.exit(5)
+if "PROXY" in selectors:
+    roots = ["PROXY"]
+else:
+    nested = set()
+    for n in selectors:
+        nested.update(m for m in members(n) if m in selectors)
+    roots = [n for n in selectors if n not in nested] or selectors
+if tag in roots and len(roots) == 1:
+    sys.exit(4)
+# BFS 找顶层 selector 到 tag 的最短路径 (直属优先于嵌套)
+queue = deque([r] for r in roots)
+seen = set(roots)
+found = None
+while queue and found is None:
+    path = queue.popleft()
+    cur = path[-1]
+    if tag in members(cur):
+        found = path
+        break
+    for m in members(cur):
+        if m in selectors and m not in seen:
+            seen.add(m)
+            queue.append(path + [m])
+if found is None:
+    sys.exit(6 if tag in proxies else 3)
+print("ROOT\t" + found[0])
+for i in range(len(found) - 1, -1, -1):
+    print(found[i] + "\t" + (tag if i == len(found) - 1 else found[i + 1]))
+PYSW
+    ); prc=$?
+    rm -f "$tmp"
+    case "$prc" in
+        0) ;;
+        3)
+            print_err "切换失败: 没有名为 $tag 的节点/分组 (先用菜单 8 列出节点核对 tag), 未切换"
+            return 1 ;;
+        4)
+            print_err "切换失败: $tag 本身就是顶层 selector, 请选它下面的节点/分组/AUTO, 未切换"
+            return 1 ;;
+        6)
+            print_err "切换失败: $tag 存在但不在任何可切换分组下 (可能只在 AUTO 测速组里), 未切换"
+            return 1 ;;
+        *)
+            print_err "切换失败: 解析 Clash API 分组失败, 未切换"
+            return 1 ;;
+    esac
+    while IFS=$'\t' read -r sel name; do
+        [[ -n "$sel" ]] || continue
+        if [[ "$sel" == "ROOT" ]]; then root="$name"; continue; fi
+        steps=$((steps + 1))
+        body=$(python3 -c 'import json,sys; print(json.dumps({"name":sys.argv[1]}))' "$name")
+        enc=$(_url_encode "$sel")
+        tmp=$(mktemp) || return 1
+        code=$(curl -sS --noproxy '*' -m 5 -X PUT \
+                   -H "Content-Type: application/json" \
+                   ${CLASH_AUTH[@]+"${CLASH_AUTH[@]}"} \
+                   -d "$body" -o "$tmp" -w '%{http_code}' \
+                   "$CLASH_API_BASE/proxies/$enc" 2>/dev/null) || code="000"
+        case "$code" in
+            200|204) done_steps=$((done_steps + 1)); rm -f "$tmp" ;;
+            000)
+                rm -f "$tmp"
+                print_err "Clash API 不可用: 连不上 $CLASH_API_BASE, 切换未完成 (已完成 $done_steps 步)"
+                return 1 ;;
+            401|403)
+                rm -f "$tmp"
+                print_err "Clash API 鉴权失败 (HTTP $code): secret 不对, 切换未完成 (已完成 $done_steps 步)"
+                return 1 ;;
+            400|404)
+                rm -f "$tmp"
+                print_err "切换失败 (HTTP $code): $name 不在 $sel 可选范围内 (配置可能刚变更, 请刷新节点列表重试; 已完成 $done_steps 步)"
+                return 1 ;;
+            *)
+                print_err "切换失败 (HTTP $code): $(head -c 200 "$tmp" 2>/dev/null) (已完成 $done_steps 步)"
+                rm -f "$tmp"
+                return 1 ;;
+        esac
+    done <<< "$plan"
+    if (( steps > 1 )); then
+        print_ok "已切换到 $tag (经分组逐级切换, ${root:-PROXY} 当前选择已更新)"
+    else
+        print_ok "${root:-PROXY} 已切换到 $tag"
+    fi
+    return 0
 }
 
 do_test_delay() { # test [tag]: Clash delay API GET /proxies/<tag>/delay
