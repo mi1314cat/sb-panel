@@ -524,6 +524,7 @@ def cmd_node_del(env, args):
         meta.unlink(missing_ok=True)
         endpoint.unlink(missing_ok=True)
         share_tag.unlink(missing_ok=True)
+        warp_prune_deleted_node(env, args.tag)
         return {"deleted": args.tag, "config_file": str(cfg_file)}
 
     data, svc = transact(env, do_delete,
@@ -570,6 +571,11 @@ def cmd_capabilities(env, args):
                        "note": "包 conf/share_client.py list（provider=sing-box）"},
         "share.revoke": {"supported": True,
                          "note": "按 tag 吊销分享（幂等，无记录也成功）"},
+        "warp.status": {"supported": True, "note": "warp-core 可选增强检测/标记/域名/fail-open watchdog"},
+        "warp.mark": {"supported": True},
+        "warp.domain": {"supported": True},
+        "warp.landing-failover": {"supported": False,
+            "note": "sing-box 无可靠落地优先级回退，明确报错不假成功"},
         "server.node.set-endpoint": {
             "supported": True,
             "note": "只改客户端产物/meta 的 server/sni/port（Argo 隧道域名），"
@@ -1958,6 +1964,760 @@ def cmd_uninstall(env, args):
     return Result(EXIT_OK, data, text)
 
 
+# ---------------------------------------------------------------- WARP 接入
+# 只调用 warp-core CLI/JSON 契约，不实现注册/WireGuard。状态 root/warp.json，
+# 拥有配置 config/00-warp.json（排序在 03-route 前，保证规则优先级）。
+# 没装 warp-core 时不生成拥有配置，建节点走原出口；启用时 ensure 自动装（可关）。
+# fail-open = selector[warp, warp-direct-v4] + warp-core watchdog 真查 trace
+# 经 Clash API 切换（urltest 选最快不是优先级回退，不用）。
+WARP_TAG = "warp"
+WARP_INSTALL_URL = "https://raw.githubusercontent.com/mi1314cat/warp-core/main/install.sh"
+_WARP_DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
+
+
+def warp_state_path(env):
+    return env.root / "warp.json"
+
+
+def warp_owned_path(env):
+    return env.config_dir / "00-warp.json"
+
+
+def warp_home(env):
+    v = os.environ.get("SB_WARP_CORE_HOME", "").strip()
+    return Path(v) if v else env.root / "warp-core-home"
+
+
+def warp_default_state():
+    return {"version": 1, "marked_nodes": [], "domains": [],
+            "fail_open": True, "landing_failover": False,
+            "auto_install": True, "clash_secret": "",
+            "clash_port": 19091, "probe_port": 19092}
+
+
+def warp_normalize_domain(raw):
+    d = str(raw or "").strip().lower()
+    d = re.sub(r"^[a-z][a-z0-9+.-]*://", "", d)
+    d = d.split("/")[0].split(":")[0].lstrip("*.").rstrip(".")
+    if not _WARP_DOMAIN_RE.match(d):
+        raise CliError(EXIT_CONFLICT,
+                       f"域名不合法: {raw!r}（要 example.com 形式，不要 IP/通配）")
+    return d
+
+
+def warp_normalize_state(data):
+    if data is None:
+        return warp_default_state()
+    if not isinstance(data, dict):
+        raise CliError(EXIT_FAIL, "warp.json 损坏（不是对象），拒绝继续")
+    out = warp_default_state()
+    marked = data.get("marked_nodes", data.get("marked", []))
+    if isinstance(marked, dict):
+        marked = [k for k, v in marked.items() if v]
+    if not isinstance(marked, list) or not all(isinstance(x, str) for x in marked):
+        raise CliError(EXIT_FAIL, "warp.json marked_nodes 损坏，拒绝继续")
+    out["marked_nodes"] = list(dict.fromkeys(marked))
+    domains = data.get("domains", data.get("domain_list", []))
+    if isinstance(domains, str):
+        domains = [d for d in domains.split(",") if d.strip()]
+    if not isinstance(domains, list):
+        raise CliError(EXIT_FAIL, "warp.json domains 损坏，拒绝继续")
+    out["domains"] = list(dict.fromkeys(warp_normalize_domain(d) for d in domains))
+    if "fail_open" in data:
+        out["fail_open"] = bool(data["fail_open"])
+    elif data.get("fail_mode") in ("open", "closed"):
+        out["fail_open"] = data["fail_mode"] == "open"
+    out["landing_failover"] = bool(data.get("landing_failover", False))
+    out["auto_install"] = bool(data.get("auto_install", True))
+    out["clash_secret"] = str(data.get("clash_secret") or "")
+    for k in ("clash_port", "probe_port"):
+        try:
+            v = int(data.get(k) or out[k])
+        except (TypeError, ValueError):
+            raise CliError(EXIT_FAIL, f"warp.json {k} 损坏，拒绝继续")
+        if not 1 <= v <= 65535:
+            raise CliError(EXIT_FAIL, f"warp.json {k} 不合法: {v}")
+        out[k] = v
+    # 环境覆盖（隔离测试/端口冲突时用，不写回状态）
+    for k, var in (("clash_port", "SB_WARP_CLASH_PORT"),
+                   ("probe_port", "SB_WARP_PROBE_PORT")):
+        if os.environ.get(var):
+            out[k] = int(os.environ[var])
+    return out
+
+
+def warp_load_state(env):
+    p = warp_state_path(env)
+    if not p.exists():
+        return warp_normalize_state(None)
+    try:
+        return warp_normalize_state(json.loads(p.read_text(encoding="utf-8")))
+    except (OSError, json.JSONDecodeError) as e:
+        raise CliError(EXIT_FAIL, f"warp.json 损坏，拒绝继续: {p}: {e}")
+
+
+def warp_save_state(env, data):
+    data = warp_normalize_state(data)
+    env.root.mkdir(parents=True, exist_ok=True)
+    write_json(warp_state_path(env), data, 0o600)
+    return data
+
+
+def warp_effective_auto_install(data):
+    if os.environ.get("SB_WARP_AUTO_INSTALL", "1") == "0":
+        return False
+    return bool(data.get("auto_install", True))
+
+
+def warp_binary(env):
+    v = os.environ.get("SB_WARP_CORE_BIN", "").strip()
+    if v:
+        p = Path(v)
+        return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+    cand = warp_home(env) / "bin" / "warp-core"
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    return shutil.which("warp-core")
+
+
+def _warp_env(env):
+    e = dict(os.environ)
+    e["WARP_CORE_HOME"] = str(warp_home(env))
+    return e
+
+
+def _warp_run(env, cmd, timeout=60, extra_env=None):
+    e = _warp_env(env)
+    if extra_env:
+        e.update(extra_env)
+    return subprocess.run([str(c) for c in cmd], capture_output=True,
+                          text=True, timeout=timeout, env=e)
+
+
+def warp_detect(env):
+    binary = warp_binary(env)
+    info = {"installed": False, "binary": binary, "version": None,
+            "registered": False, "home": str(warp_home(env))}
+    if not binary:
+        return info
+    try:
+        r = _warp_run(env, [binary, "capabilities", "--json"], 30)
+        doc = json.loads(r.stdout)
+        if r.returncode == 0 and doc.get("ok"):
+            info["installed"] = True
+            info["version"] = doc.get("version") or (doc.get("data") or {}).get("version")
+    except Exception:
+        return info
+    if info["installed"]:
+        try:
+            r = _warp_run(env, [binary, "status", "--json"], 30)
+            doc = json.loads(r.stdout)
+            info["registered"] = bool((doc.get("data") or {}).get("registered"))
+        except Exception:
+            info["registered"] = False
+    return info
+
+
+def _warp_json(env, args, timeout=60):
+    binary = warp_binary(env)
+    if not binary:
+        raise CliError(EXIT_FAIL,
+                       "warp-core 未安装：WARP 标记/域名不可用（建节点不受影响，"
+                       "走原出口）。手动一键安装: "
+                       f"curl -fsSL {WARP_INSTALL_URL} | bash 后重试，"
+                       "或开启自动安装（sbcli warp auto-install on）")
+    try:
+        r = _warp_run(env, [binary, *args, "--json"], timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise CliError(EXIT_FAIL, f"warp-core 调用失败: {e}")
+    try:
+        doc = json.loads(r.stdout)
+    except (json.JSONDecodeError, TypeError):
+        doc = None
+    if r.returncode != 0 or not isinstance(doc, dict) or not doc.get("ok"):
+        msg = (doc or {}).get("message") or (r.stderr or r.stdout).strip()
+        raise CliError(EXIT_FAIL,
+                       f"warp-core {' '.join(args)} 失败: {str(msg)[:300]}")
+    return doc.get("data") or {}
+
+
+def warp_ensure(env):
+    data = warp_load_state(env)
+    info = warp_detect(env)
+    installed_now = registered_now = False
+    if not info["installed"]:
+        if not warp_effective_auto_install(data):
+            raise CliError(EXIT_FAIL,
+                           "warp-core 未安装，且自动安装已关闭"
+                           "（SB_WARP_AUTO_INSTALL=0 或 auto-install off）；"
+                           "WARP 标记/域名不可用，建节点不受影响。手动安装: "
+                           f"curl -fsSL {WARP_INSTALL_URL} | bash")
+        warp_home(env).mkdir(parents=True, exist_ok=True)
+        local = os.environ.get("SB_WARP_INSTALLER", "").strip()
+        if local:
+            if not Path(local).is_file():
+                raise CliError(EXIT_FAIL, f"本地 warp-core 安装器不存在: {local}")
+            cmd = ["bash", local]
+        else:
+            url = os.environ.get("SB_WARP_INSTALL_URL", WARP_INSTALL_URL)
+            cmd = ["bash", "-c", 'set -o pipefail; curl -fsSL "$1" | bash',
+                   "bash", url]
+        try:
+            r = _warp_run(env, cmd, 300)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise CliError(EXIT_FAIL, f"warp-core 自动安装失败: {e}")
+        if r.returncode != 0:
+            raise CliError(EXIT_FAIL, "warp-core 自动安装失败: "
+                           f"{(r.stderr or r.stdout).strip()[-300:]}")
+        installed_now = True
+        info = warp_detect(env)
+        if not info["installed"]:
+            raise CliError(EXIT_FAIL,
+                           "warp-core 自动安装后仍检测不到，未启用 WARP")
+    if not info["registered"]:
+        _warp_json(env, ["register"], 180)
+        registered_now = True
+        info = warp_detect(env)
+        if not info["registered"]:
+            raise CliError(EXIT_FAIL, "warp-core 注册后仍未注册，未启用 WARP")
+    return {**info, "installed_now": installed_now,
+            "registered_now": registered_now,
+            "auto_install": warp_effective_auto_install(data)}
+
+
+def _warp_other_docs(env):
+    docs = []
+    owned = warp_owned_path(env).name
+    if env.config_dir.is_dir():
+        for f in sorted(env.config_dir.glob("*.json")):
+            if f.name == owned:
+                continue
+            try:
+                docs.append((f, read_json(f)))
+            except Exception:
+                continue
+    return docs
+
+
+def warp_landing_map(env, node_tags):
+    """入站 -> 落地出站：03-route 等无条件 inbound 规则指向非 direct/block/warp。"""
+    out = {}
+    for _f, doc in _warp_other_docs(env):
+        for rule in (doc.get("route") or {}).get("rules") or []:
+            if not isinstance(rule, dict):
+                continue
+            tag = rule.get("outbound")
+            if not tag or tag in ("direct", "block", WARP_TAG) \
+                    or str(tag).startswith("warp-"):
+                continue
+            if set(rule) - {"inbound", "outbound", "action"}:
+                continue
+            for inbound in rule.get("inbound") or []:
+                if inbound in node_tags and inbound not in out:
+                    out[inbound] = tag
+    return out
+
+
+def _warp_fragment(data):
+    if isinstance(data, dict) and "fragment" in data:
+        return data["fragment"], data.get("notes") or [], data.get("requires") or []
+    return data, [], []
+
+
+def _warp_provider(env, kind, **kw):
+    if kind == "outbound":
+        return _warp_json(env, ["gen", "outbound", "--kernel", "sing-box",
+                                "--tag", WARP_TAG, "--ip-preference", "ipv4"])
+    if kind == "dns":
+        return _warp_json(env, ["gen", "dns", "--kernel", "sing-box",
+                                "--inbound-tag", kw.get("inbound_tag", "warp-probe"),
+                                "--tag", WARP_TAG, "--ip-preference", "ipv4"])
+    args = ["gen", "route", "--kernel", "sing-box",
+            "--inbound-tag", kw["inbound_tag"], "--egress", kw["egress"],
+            "--fail-mode", kw["fail_mode"], "--ip-preference", "ipv4",
+            "--tag", WARP_TAG, "--no-landing-failover"]
+    if kw.get("landing_tag"):
+        args += ["--landing-tag", kw["landing_tag"]]
+    if kw.get("landing_first"):
+        args.append("--landing-first")
+    if kw.get("domains"):
+        args += ["--domains", ",".join(kw["domains"])]
+    return _warp_json(env, args)
+
+
+def warp_build_config(env, data, provider=None):
+    """生成拥有配置 00-warp.json；无标记/域名返回 None（不调用 warp-core）。"""
+    nodes, _eps, _files = scan_config(env)
+    node_tags = [n["tag"] for n in nodes if n.get("tag")
+                 and not str(n["tag"]).startswith("warp-")]
+    marked = [m for m in data["marked_nodes"] if m in node_tags]
+    domains = data["domains"]
+    if not marked and not domains:
+        return None, {"active": False, "marked_nodes": [], "domains": []}
+    if data.get("landing_failover"):
+        raise CliError(EXIT_CONFLICT,
+                       "sing-box 无可靠落地优先级回退机制（urltest 选最快不是"
+                       "优先级回退），落地故障自动切 WARP 不支持；"
+                       "关掉 landing-failover 后落地优先仍生效")
+    provider = provider or (lambda kind, **kw: _warp_provider(env, kind, **kw))
+    fail_mode = "open" if data["fail_open"] else "closed"
+    target = "warp-fallback" if data["fail_open"] else WARP_TAG
+    landing = warp_landing_map(env, set(node_tags))
+    notes, requires = [], []
+
+    outbound_frag, n_, r_ = _warp_fragment(provider("outbound"))
+    notes += n_; requires += r_
+    # 代表性 route 片段：校验契约并取 selector/direct-v4 出站与域名规则形态
+    rep_inbound = (marked or node_tags or ["warp-domain"])[0]
+    route_frag, n_, r_ = _warp_fragment(provider(
+        "route", inbound_tag=rep_inbound,
+        egress="warp" if marked else "direct", fail_mode=fail_mode,
+        domains=domains))
+    notes += n_; requires += r_
+    for inbound, tag in landing.items():
+        _f, n_, r_ = _warp_fragment(provider(
+            "route", inbound_tag=inbound, egress="landing",
+            fail_mode=fail_mode, landing_tag=tag, landing_first=True,
+            domains=domains))
+        notes += n_; requires += r_
+    dns_frag, n_, r_ = _warp_fragment(provider(
+        "dns", inbound_tag=(marked or ["warp-probe"])[0]))
+    notes += n_; requires += r_
+
+    # 现有 DNS/clash 冲突避让：已有同名 server/clash_api 则复用或改名
+    existing_dns_tags, existing_clash = set(), None
+    existing_default_resolver = None
+    for _f, doc in _warp_other_docs(env):
+        for s in (doc.get("dns") or {}).get("servers") or []:
+            if isinstance(s, dict) and s.get("tag"):
+                existing_dns_tags.add(s["tag"])
+        clash = (doc.get("experimental") or {}).get("clash_api") or {}
+        if clash.get("external_controller"):
+            existing_clash = clash
+        resolver = (doc.get("route") or {}).get("default_domain_resolver")
+        if resolver:
+            existing_default_resolver = resolver
+    warp_dns_tag = "warp-dns" if "warp-dns" not in existing_dns_tags else "warp-dns-sb"
+    local_tag = "local" if "local" not in existing_dns_tags else "warp-local"
+
+    rules = [{"action": "sniff"},
+             {"inbound": ["warp-probe"], "outbound": WARP_TAG}]
+    # 落地优先：同入站全部流量先走落地，遮蔽域名/标记
+    for inbound in node_tags:
+        if inbound in landing:
+            rules.append({"inbound": [inbound], "outbound": landing[inbound]})
+    if domains:
+        rules.append({"domain_suffix": domains, "ip_version": 6,
+                      "action": "reject"})
+        rules.append({"domain_suffix": domains, "outbound": target})
+    for inbound in marked:
+        if inbound in landing:
+            continue
+        rules.append({"inbound": [inbound], "ip_version": 6,
+                      "action": "reject"})
+        rules.append({"inbound": [inbound], "outbound": target})
+
+    outbounds = []
+    for ob in route_frag.get("outbounds") or []:
+        ob = json.loads(json.dumps(ob))
+        # direct-v4 的 domain_resolver 指向 local；改名时同步
+        resolver = ob.get("domain_resolver")
+        if isinstance(resolver, dict) and resolver.get("server") == "local":
+            resolver["server"] = local_tag
+        outbounds.append(ob)
+
+    dns_servers = []
+    for s in (dns_frag.get("dns") or {}).get("servers") or []:
+        s = json.loads(json.dumps(s))
+        if s.get("tag") == "warp-dns":
+            s["tag"] = warp_dns_tag
+            s["detour"] = target  # fail-open 时 DNS 也随 selector 回退 IPv4
+        elif s.get("tag") == "local":
+            s["tag"] = local_tag
+        dns_servers.append(s)
+    dns_rules = [{"domain": ["engage.cloudflareclient.com"], "server": local_tag}]
+    if marked:
+        dns_rules.append({"inbound": marked, "server": warp_dns_tag})
+    if domains:
+        dns_rules.append({"domain_suffix": domains, "server": warp_dns_tag})
+
+    cfg = {
+        "inbounds": [{"type": "mixed", "tag": "warp-probe",
+                      "listen": "127.0.0.1",
+                      "listen_port": data["probe_port"]}],
+        "endpoints": outbound_frag.get("endpoints") or [],
+        "outbounds": outbounds,
+        "dns": {"servers": dns_servers, "rules": dns_rules},
+        "route": {"rules": rules},
+    }
+    if not existing_default_resolver:
+        cfg["route"]["default_domain_resolver"] = local_tag
+    clash_port, clash_secret = data["clash_port"], data.get("clash_secret") or ""
+    if existing_clash:
+        ctrl = str(existing_clash["external_controller"])
+        clash_port = int(ctrl.rsplit(":", 1)[1]) if ":" in ctrl else clash_port
+        clash_secret = str(existing_clash.get("secret") or "")
+    else:
+        cfg["experimental"] = {"clash_api": {
+            "external_controller": f"127.0.0.1:{data['clash_port']}",
+            "secret": clash_secret}}
+    report = {"active": True, "marked_nodes": marked, "domains": domains,
+              "landing": landing, "fail_mode": fail_mode,
+              "clash_port": clash_port, "probe_port": data["probe_port"],
+              "notes": list(dict.fromkeys(notes)),
+              "requires": list(dict.fromkeys(requires))}
+    return cfg, report
+
+
+def warp_watchdog_paths(env):
+    return (env.root / "warp-watchdog.pid", env.root / "warp-watchdog.log",
+            env.root / "warp-watchdog-state.json")
+
+
+def warp_watchdog_status(env):
+    pid_file, _log, state_file = warp_watchdog_paths(env)
+    running, pid = False, None
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text().strip())
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode()
+            running = "watchdog" in cmdline
+        except Exception:
+            running = False
+    state = {}
+    if state_file.is_file():
+        try:
+            state = json.loads(state_file.read_text())
+        except Exception:
+            state = {}
+    return {"running": running, "pid": pid if running else None,
+            "current": state.get("current"), "healthy": state.get("healthy"),
+            "switches": state.get("switches")}
+
+
+def warp_watchdog_stop(env):
+    pid_file, _l, _s = warp_watchdog_paths(env)
+    st = warp_watchdog_status(env)
+    if st["running"] and st["pid"]:
+        try:
+            os.kill(st["pid"], 15)
+        except OSError:
+            pass
+    pid_file.unlink(missing_ok=True)
+    return st
+
+
+def warp_watchdog_sync(env, data, report):
+    """active+fail_open 时确保 watchdog 在跑，否则停。返回状态。"""
+    if not (report.get("active") and data.get("fail_open")):
+        warp_watchdog_stop(env)
+        return warp_watchdog_status(env)
+    if warp_watchdog_status(env)["running"]:
+        return warp_watchdog_status(env)
+    binary = warp_binary(env)
+    if not binary:
+        raise CliError(EXIT_FAIL, "fail-open watchdog 无法启动：warp-core 未安装")
+    pid_file, log_file, state_file = warp_watchdog_paths(env)
+    env.root.mkdir(parents=True, exist_ok=True)
+    secret = data.get("clash_secret") or ""
+    # 复用已有 clash_api 时 secret 以现有配置为准
+    for _f, doc in _warp_other_docs(env):
+        clash = (doc.get("experimental") or {}).get("clash_api") or {}
+        if clash.get("external_controller"):
+            secret = str(clash.get("secret") or "")
+    cmd = [binary, "watchdog",
+           "--api", f"http://127.0.0.1:{report['clash_port']}",
+           "--selector", "warp-fallback",
+           "--probe-socks", f"127.0.0.1:{data['probe_port']}",
+           "--interval", "5", "--fail-threshold", "2",
+           "--recover-threshold", "2",
+           "--state-file", str(state_file), "--log-file", str(log_file)]
+    log_fh = open(log_file, "a", encoding="utf-8")
+    proc = subprocess.Popen([str(c) for c in cmd], stdout=log_fh,
+                            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                            start_new_session=True,
+                            env={**_warp_env(env),
+                                 "WARP_WATCHDOG_API_SECRET": secret})
+    pid_file.write_text(str(proc.pid), encoding="utf-8")
+    os.chmod(pid_file, 0o600)
+    time.sleep(0.3)
+    if proc.poll() is not None:
+        raise CliError(EXIT_FAIL,
+                       f"fail-open watchdog 启动后退出 rc={proc.returncode}，"
+                       f"见 {log_file}")
+    return warp_watchdog_status(env)
+
+
+def warp_status_data(env):
+    data = warp_load_state(env)
+    info = warp_detect(env)
+    nodes, _e, _f = scan_config(env)
+    tags = {n["tag"] for n in nodes if n.get("tag")}
+    marked = [m for m in data["marked_nodes"] if m in tags]
+    stale = [m for m in data["marked_nodes"] if m not in tags]
+    warnings = []
+    if not info["installed"]:
+        warnings.append("warp-core 未安装：WARP 标记/域名不可用，建节点正常走原出口；"
+                        "启用标记/域名时"
+                        + ("将自动一键安装" if warp_effective_auto_install(data)
+                           else "自动安装已关，需手动安装"))
+    elif not info["registered"]:
+        warnings.append("warp-core 已安装未注册：启用标记/域名时自动注册（独立账号）")
+    if stale:
+        warnings.append(f"标记引用了不存在的节点（已忽略）: {stale}")
+    return {**info, "enabled": bool(marked or data["domains"]),
+            "marked_nodes": marked, "stale_marked_nodes": stale,
+            "domains": data["domains"], "fail_open": data["fail_open"],
+            "landing_failover": data["landing_failover"],
+            "landing_failover_supported": False,
+            "auto_install": warp_effective_auto_install(data),
+            "watchdog": warp_watchdog_status(env), "warnings": warnings}
+
+
+def _warp_apply(env, mutator, ensure_needed=False, no_restart=False):
+    if ensure_needed:
+        warp_ensure(env)
+    state_file, owned = warp_state_path(env), warp_owned_path(env)
+
+    def do_write():
+        data = warp_load_state(env)
+        result = mutator(data)
+        if (data["marked_nodes"] or data["domains"]) \
+                and not data.get("clash_secret"):
+            data["clash_secret"] = secrets.token_urlsafe(24)
+        data = warp_save_state(env, data)
+        cfg, report = warp_build_config(env, data)
+        if cfg is None:
+            owned.unlink(missing_ok=True)
+        else:
+            write_json(owned, cfg, 0o600)
+        return data, report, result
+
+    (data, report, result), svc = transact(
+        env, do_write, extra_paths=[state_file], no_restart=no_restart)
+    watchdog = warp_watchdog_sync(env, data, report)
+    out = {"warp": warp_status_data(env), "report": report,
+           "watchdog": watchdog, **svc}
+    if isinstance(result, dict):
+        out.update(result)
+    return out
+
+
+def cmd_warp(env, args):
+    action = args.warp_action
+    no_restart = bool(getattr(args, "no_restart", False))
+    if action == "status":
+        data = warp_status_data(env)
+        text = (f"installed={data['installed']} registered={data['registered']} "
+                f"enabled={data['enabled']} marked={data['marked_nodes']} "
+                f"domains={data['domains']} fail_open={data['fail_open']} "
+                f"watchdog_running={data['watchdog']['running']}")
+        if data["warnings"]:
+            text += "\n" + "\n".join(data["warnings"])
+        return Result(EXIT_OK, data, text)
+    if action == "ensure":
+        data = warp_ensure(env)
+        return Result(EXIT_OK, data,
+                      f"warp-core {data.get('version')} 已安装已注册"
+                      f"（home={data['home']}）")
+    if action == "mark":
+        tag, on = args.tag, args.on_off == "on"
+        if on and not find_node(env, tag):
+            raise CliError(EXIT_NOT_FOUND, f"节点不存在: {tag}")
+
+        def mutate(data):
+            if on and tag not in data["marked_nodes"]:
+                data["marked_nodes"].append(tag)
+            if not on:
+                data["marked_nodes"] = [m for m in data["marked_nodes"] if m != tag]
+            return {"node": tag, "marked": on}
+        out = _warp_apply(env, mutate, ensure_needed=on, no_restart=no_restart)
+        return Result(EXIT_OK, out, f"节点 {tag} WARP 标记 {'开' if on else '关'}")
+    if action == "domain":
+        sub = args.domain_action
+        if sub == "list":
+            domains = warp_load_state(env)["domains"]
+            return Result(EXIT_OK, {"domains": domains},
+                          "域名名单: " + (", ".join(domains) or "（空）"))
+        domain = warp_normalize_domain(args.domain)
+        if sub == "add":
+            def mutate(data):
+                if domain not in data["domains"]:
+                    data["domains"].append(domain)
+                return {"domain": domain, "domains": list(data["domains"])}
+            out = _warp_apply(env, mutate, ensure_needed=True,
+                              no_restart=no_restart)
+            return Result(EXIT_OK, out, f"域名 {domain} 已加入 WARP 名单")
+        if sub == "remove":
+            def mutate(data):
+                if domain not in data["domains"]:
+                    raise CliError(EXIT_NOT_FOUND, f"域名不在名单中: {domain}")
+                data["domains"] = [d for d in data["domains"] if d != domain]
+                return {"domain": domain, "domains": list(data["domains"])}
+            out = _warp_apply(env, mutate, no_restart=no_restart)
+            return Result(EXIT_OK, out, f"域名 {domain} 已移出 WARP 名单")
+        raise CliError(EXIT_USAGE, "warp domain 需要 add|remove|list")
+    if action in ("fail-open", "landing-failover", "auto-install"):
+        on = args.on_off == "on"
+        if action == "landing-failover" and on:
+            raise CliError(EXIT_CONFLICT,
+                           "sing-box 无可靠落地优先级回退机制（urltest 选最快不是"
+                           "优先级回退），落地故障自动切 WARP 不支持；"
+                           "落地优先本身仍生效，落地坏时该入站不通不泄漏")
+        key = {"fail-open": "fail_open", "landing-failover": "landing_failover",
+               "auto-install": "auto_install"}[action]
+        if action == "auto-install":
+            data = warp_load_state(env)
+            data[key] = on
+            warp_save_state(env, data)
+            return Result(EXIT_OK, {"warp": warp_status_data(env)},
+                          f"自动安装 {'开' if on else '关'}")
+        def mutate(data):
+            data[key] = on
+            return {key: on}
+        out = _warp_apply(env, mutate, no_restart=no_restart)
+        return Result(EXIT_OK, out, f"{action} {'开' if on else '关'}")
+    if action == "cleanup":
+        before = warp_load_state(env)
+        def mutate(data):
+            data["marked_nodes"] = []
+            data["domains"] = []
+            return {"removed_marked_nodes": before["marked_nodes"],
+                    "removed_domains": before["domains"]}
+        out = _warp_apply(env, mutate, no_restart=no_restart)
+        return Result(EXIT_OK, out,
+                      "WARP 引用已清理，节点回原出口；现在可安全卸载 warp-core")
+    if action == "uninstall-check":
+        st = warp_status_data(env)
+        refs = {"marked_nodes": st["marked_nodes"], "domains": st["domains"]}
+        can = not (refs["marked_nodes"] or refs["domains"])
+        data = {"can_uninstall": can, "references": refs,
+                "installed": st["installed"], "registered": st["registered"],
+                "home": st["home"],
+                "hint": ("无引用，可安全卸载 warp-core" if can else
+                         "先 sbcli warp cleanup 清理引用回直连，再卸载 warp-core")}
+        if not can:
+            raise CliError(EXIT_FAIL, data["hint"], data)
+        return Result(EXIT_OK, data, data["hint"])
+    if action == "watchdog":
+        sub = args.watchdog_action
+        if sub == "status":
+            data = warp_watchdog_status(env)
+            return Result(EXIT_OK, data, f"watchdog running={data['running']} "
+                          f"current={data['current']} healthy={data['healthy']}")
+        if sub == "stop":
+            warp_watchdog_stop(env)
+            return Result(EXIT_OK, warp_watchdog_status(env), "watchdog 已停")
+        if sub == "start":
+            data = warp_load_state(env)
+            cfg, report = warp_build_config(env, data)
+            if cfg is None or not data["fail_open"]:
+                raise CliError(EXIT_CONFLICT,
+                               "WARP 未启用或 fail-open 已关，watchdog 不需要运行")
+            return Result(EXIT_OK, warp_watchdog_sync(env, data, report),
+                          "watchdog 已启动")
+        raise CliError(EXIT_USAGE, "warp watchdog 需要 status|start|stop")
+    if action == "menu":
+        return warp_menu(env)
+    raise CliError(EXIT_USAGE,
+                   "warp 需要 status|ensure|mark|domain|fail-open|"
+                   "landing-failover|auto-install|cleanup|uninstall-check|watchdog|menu")
+
+
+def warp_menu(env):
+    """终端 WARP 子菜单；EOF/0 返回，未知选择明确提示不崩。"""
+    while True:
+        st = warp_status_data(env)
+        print("\nWARP 管理（warp-core 可选增强）")
+        print(f" 已安装={st['installed']} 已注册={st['registered']} "
+              f"启用={st['enabled']} 标记={st['marked_nodes']} "
+              f"域名={st['domains']} fail-open={st['fail_open']} "
+              f"自动安装={st['auto_install']} "
+              f"watchdog={st['watchdog']['running']}")
+        for w in st["warnings"]:
+            print(f" 提示: {w}")
+        print(" 1 状态  2 标记节点  3 取消标记  4 添加域名  5 删除域名")
+        print(" 6 fail-open 开关  7 自动安装开关  8 卸载检查  9 清理引用  0 返回")
+        try:
+            choice = input("请选择: ").strip()
+        except EOFError:
+            print()
+            return Result(EXIT_OK, {"menu": "exit"}, "")
+        try:
+            if choice in ("0", "q", "exit"):
+                return Result(EXIT_OK, {"menu": "exit"}, "")
+            elif choice == "1":
+                print(json.dumps(st, ensure_ascii=False, indent=2))
+            elif choice in ("2", "3"):
+                tag = input("节点 tag: ").strip()
+                args = argparse.Namespace(warp_action="mark", tag=tag,
+                                          on_off="on" if choice == "2" else "off",
+                                          no_restart=False)
+                print(cmd_warp(env, args).text)
+            elif choice in ("4", "5"):
+                domain = input("域名: ").strip()
+                args = argparse.Namespace(
+                    warp_action="domain",
+                    domain_action="add" if choice == "4" else "remove",
+                    domain=domain, no_restart=False)
+                print(cmd_warp(env, args).text)
+            elif choice in ("6", "7"):
+                cur = st["fail_open"] if choice == "6" else st["auto_install"]
+                args = argparse.Namespace(
+                    warp_action="fail-open" if choice == "6" else "auto-install",
+                    on_off="off" if cur else "on", no_restart=False)
+                print(cmd_warp(env, args).text)
+            elif choice == "8":
+                args = argparse.Namespace(warp_action="uninstall-check")
+                print(cmd_warp(env, args).text)
+            elif choice == "9":
+                if input("确认清理全部 WARP 引用回直连? [y/N]: ").strip().lower() == "y":
+                    args = argparse.Namespace(warp_action="cleanup",
+                                              no_restart=False)
+                    print(cmd_warp(env, args).text)
+                else:
+                    print("已取消")
+            else:
+                print(f"无效选项 {choice}")
+        except CliError as e:
+            print(f"错误（code={e.code}）: {e.message}")
+
+
+def warp_prune_deleted_node(env, tag):
+    """删节点事务内调用：摘标记并同步拥有配置（不依赖 warp-core 在线生成）。"""
+    if not warp_state_path(env).exists():
+        return
+    data = warp_load_state(env)
+    if tag not in data["marked_nodes"]:
+        return
+    data["marked_nodes"] = [m for m in data["marked_nodes"] if m != tag]
+    warp_save_state(env, data)
+    owned = warp_owned_path(env)
+    if not data["marked_nodes"] and not data["domains"]:
+        owned.unlink(missing_ok=True)
+        return
+    if owned.is_file():
+        try:
+            cfg = read_json(owned)
+        except Exception:
+            return
+        for rule in (cfg.get("route") or {}).get("rules") or []:
+            if isinstance(rule.get("inbound"), list):
+                rule["inbound"] = [i for i in rule["inbound"] if i != tag]
+        cfg["route"]["rules"] = [
+            r for r in cfg["route"]["rules"]
+            if not (isinstance(r.get("inbound"), list) and not r["inbound"])]
+        for rule in (cfg.get("dns") or {}).get("rules") or []:
+            if isinstance(rule.get("inbound"), list):
+                rule["inbound"] = [i for i in rule["inbound"] if i != tag]
+        cfg["dns"]["rules"] = [
+            r for r in cfg.get("dns", {}).get("rules", [])
+            if not (isinstance(r.get("inbound"), list) and not r["inbound"])]
+        write_json(owned, cfg, 0o600)
+
+
+
 # ---------------------------------------------------------------- CLI parsing / main
 class Parser(argparse.ArgumentParser):
     def error(self, message):
@@ -2127,6 +2887,31 @@ def build_parser():
     sp.add_argument("--no-restart", action="store_true")
     add_yes_json(sp)
 
+    p = sub.add_parser("warp", help="WARP 接入（warp-core 可选增强）")
+    wsub = p.add_subparsers(dest="warp_action", metavar="ACTION")
+    for _name, _help in (("status", "WARP 状态（未安装明确提示）"),
+                         ("ensure", "确保 warp-core 已安装已注册（独立账号）"),
+                         ("cleanup", "清理全部 WARP 引用回直连"),
+                         ("uninstall-check", "卸载 warp-core 前引用检查"),
+                         ("menu", "终端 WARP 子菜单")):
+        sp = wsub.add_parser(_name, help=_help)
+        sp.add_argument("--no-restart", action="store_true")
+        add_yes_json(sp)
+    sp = wsub.add_parser("mark", help="节点 WARP 标记 on/off")
+    sp.add_argument("tag"); sp.add_argument("on_off", choices=["on", "off"])
+    sp.add_argument("--no-restart", action="store_true"); add_yes_json(sp)
+    sp = wsub.add_parser("domain", help="域名名单 add/remove/list")
+    sp.add_argument("domain_action", choices=["add", "remove", "list"])
+    sp.add_argument("domain", nargs="?")
+    sp.add_argument("--no-restart", action="store_true"); add_yes_json(sp)
+    for _name in ("fail-open", "landing-failover", "auto-install"):
+        sp = wsub.add_parser(_name, help=f"{_name} on/off")
+        sp.add_argument("on_off", choices=["on", "off"])
+        sp.add_argument("--no-restart", action="store_true"); add_yes_json(sp)
+    sp = wsub.add_parser("watchdog", help="fail-open watchdog status/start/stop")
+    sp.add_argument("watchdog_action", choices=["status", "start", "stop"])
+    add_yes_json(sp)
+
     p = sub.add_parser("uninstall", help="停服务删 unit 并吊销 provider=sing-box 公共分享"
                                          "（需 --force；--purge 删 SB_ROOT 需 --yes）")
     p.add_argument("--force", action="store_true")
@@ -2187,6 +2972,10 @@ def dispatch(env, args):
         if args.endpoint_action == "add":
             return cmd_endpoint_add(env, args)
         raise CliError(EXIT_USAGE, "endpoint 需要子命令 list|add")
+    if cmd == "warp":
+        if not args.warp_action:
+            raise CliError(EXIT_USAGE, "warp 需要子命令 status|ensure|mark|domain|menu 等")
+        return cmd_warp(env, args)
     if cmd == "uninstall":
         return cmd_uninstall(env, args)
     raise CliError(EXIT_USAGE, "缺子命令（--help 查看用法）")

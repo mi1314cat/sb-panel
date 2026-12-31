@@ -215,6 +215,7 @@ net_menu() {
         echo -e "${CYAN}2)${RESET} DNS 管理"
         echo -e "${CYAN}3)${RESET} 规则集管理 (rule-set)"
         echo -e "${CYAN}4)${RESET} 出站管理 (outbound)"
+        echo -e "${CYAN}5)${RESET} WARP 管理 (标记/域名/fail-open, warp-core 可选增强)"
         echo -e "${CYAN}0)${RESET} 返回"
         read -r -p "请选择: " c || { clear; exit 0; }
         case "$c" in
@@ -222,6 +223,7 @@ net_menu() {
             2) run_module dns.sh ;;
             3) run_module ruleset.sh ;;
             4) run_module outbound.sh ;;
+            5) run_sbcli warp menu ;;
             0) return ;;
             *) echo -e "${RED}无效选项 $c${RESET}" ;;
         esac
@@ -458,7 +460,7 @@ if [[ -n "${1:-}" ]]; then
                 *) echo "用法: $0 service [start|stop|restart|status]" >&2; exit 2 ;;
             esac ;;
         list)    list_configs ;;
-        kernel|config|endpoint) run_sbcli "$@" ;;
+        kernel|config|endpoint|warp) run_sbcli "$@" ;;
         node)
             case "${2:-}" in
                 list)   list_nodes ;;
