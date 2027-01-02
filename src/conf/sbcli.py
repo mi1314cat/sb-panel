@@ -571,6 +571,12 @@ def cmd_capabilities(env, args):
                        "note": "包 conf/share_client.py list（provider=sing-box）"},
         "share.revoke": {"supported": True,
                          "note": "按 tag 吊销分享（幂等，无记录也成功）"},
+        "feeder.ensure": {"supported": True, "note": "转化器托管：确保 sing-box 二进制可用"},
+        "feeder.run": {"supported": True, "note": "以调用方配置起独立 feeder 进程/单元，起前强制 check"},
+        "feeder.status": {"supported": True},
+        "feeder.stop": {"supported": True},
+        "feeder.restart": {"supported": True},
+        "feeder.check": {"supported": True, "note": "只校验调用方 feeder 配置（字段维护归 SB 项目）"},
         "warp.status": {"supported": True, "note": "warp-core 可选增强检测/标记/域名/fail-open watchdog"},
         "warp.mark": {"supported": True},
         "warp.domain": {"supported": True},
@@ -2718,6 +2724,259 @@ def warp_prune_deleted_node(env, tag):
 
 
 
+# ---------------------------------------------------------------- feeder
+# 转化器托管接口：供无 WireGuard 出站的内核项目（如 HY2）调用。
+# 配置内容（socks 入站/WG endpoint/selector/IPv6 护栏）由调用方生成，
+# SB 只负责二进制、sing-box check 校验与独立进程/systemd 单元托管。
+# 每个调用方一份：$SB_ROOT/feeder/<name>/（config 副本 0600 + meta + pid/log），
+# 单元名 sb-feeder-<name>，只动自己那份，不碰 SB 节点服务。
+# SB_FEEDER_MODE=systemd|process 可强制模式；默认有真 systemd 用 systemd，
+# 否则进程模式（隔离/无 systemd 环境）。
+
+def feeder_dir(env, name):
+    return env.root / "feeder" / name
+
+
+def feeder_unit(name):
+    return f"sb-feeder-{name}"
+
+
+def feeder_mode(env):
+    m = (os.environ.get("SB_FEEDER_MODE") or "").strip().lower()
+    if m in ("systemd", "process"):
+        return m
+    if shutil.which("systemctl") and Path("/run/systemd/system").is_dir():
+        return "systemd"
+    return "process"
+
+
+def feeder_check_name(name):
+    if not name or not TAG_RE.match(name):
+        raise CliError(EXIT_USAGE, f"非法 feeder 名称: {name}（字母数字开头，含 ._-）")
+    return name
+
+
+def feeder_ensure(env, install=True):
+    """确保 sing-box 二进制可用，返回 {bin, version, installed}。"""
+    if env.bin.is_file() and os.access(env.bin, os.X_OK):
+        version, _ = kernel_version(env)
+        return {"bin": str(env.bin), "version": version, "installed": False}
+    if not install:
+        raise CliError(EXIT_NOT_FOUND,
+                       f"sing-box 二进制不存在: {env.bin}（feeder ensure 不带 --no-install 可自动安装）",
+                       {"bin": str(env.bin), "version": None, "installed": False})
+    data = kernel_install(env)
+    return {"bin": str(env.bin), "version": data.get("version"), "installed": True}
+
+
+def feeder_check_config(env, config_path):
+    """校验调用方 feeder 配置：JSON 合法 + sing-box check -c。返回 data。"""
+    p = Path(config_path)
+    if not p.is_file():
+        raise CliError(EXIT_NOT_FOUND, f"feeder 配置不存在: {p}")
+    try:
+        cfg = read_json(p)
+    except Exception as e:
+        raise CliError(EXIT_CONFLICT, f"feeder 配置 JSON 非法: {p}: {e}",
+                       {"ok": False, "config": str(p)})
+    if not isinstance(cfg, dict):
+        raise CliError(EXIT_CONFLICT, f"feeder 配置不是 JSON 对象: {p}",
+                       {"ok": False, "config": str(p)})
+    if not (env.bin.is_file() and os.access(env.bin, os.X_OK)):
+        raise CliError(EXIT_NOT_FOUND,
+                       f"sing-box 二进制不存在，无法校验: {env.bin}（先 feeder ensure）",
+                       {"ok": False, "config": str(p)})
+    r = run([env.bin, "check", "-c", p], timeout=60)
+    out = ((r.stdout or "") + (r.stderr or "")).strip()
+    ports = [i.get("listen_port") for i in cfg.get("inbounds") or []
+             if isinstance(i, dict) and i.get("listen_port")]
+    data = {"ok": r.returncode == 0, "config": str(p), "output": out,
+            "inbound_ports": ports}
+    if r.returncode != 0:
+        raise CliError(EXIT_CONFLICT, f"sing-box check 失败: {out[-2000:]}", data)
+    return data
+
+
+def _feeder_pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def feeder_status_data(env, name):
+    d = feeder_dir(env, name)
+    meta = {}
+    if (d / "meta.json").is_file():
+        try:
+            meta = read_json(d / "meta.json")
+        except Exception:
+            meta = {}
+    mode = meta.get("mode") or feeder_mode(env)
+    pid = None
+    if (d / "pid").is_file():
+        try:
+            pid = int((d / "pid").read_text().strip())
+        except ValueError:
+            pid = None
+    if mode == "systemd" and shutil.which("systemctl"):
+        r = run(["systemctl", "is-active", feeder_unit(name)], timeout=15)
+        state = (r.stdout or "").strip().splitlines()[0] if (r.stdout or "").strip() else "unknown"
+        active = state == "active"
+    else:
+        active = _feeder_pid_alive(pid)
+        state = "active" if active else "inactive"
+    return {"name": name, "mode": mode, "unit": feeder_unit(name),
+            "state": state, "active": active, "pid": pid,
+            "config": str(d / "config.json") if (d / "config.json").is_file() else None,
+            "source_config": meta.get("source_config"),
+            "inbound_ports": meta.get("inbound_ports") or [],
+            "bin": str(env.bin), "updated_at": meta.get("updated_at")}
+
+
+def _feeder_write_unit(env, name):
+    d = feeder_dir(env, name)
+    unit = feeder_unit(name)
+    content = (
+        "[Unit]\n"
+        f"Description=sing-box feeder ({name}, managed by sbcli)\n"
+        "After=network.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={env.bin} run -c {d / 'config.json'}\n"
+        "Restart=on-failure\n"
+        "RestartSec=3\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n")
+    env.unit_dir.mkdir(parents=True, exist_ok=True)
+    (env.unit_dir / f"{unit}.service").write_text(content, encoding="utf-8")
+    run(["systemctl", "daemon-reload"], timeout=30)
+
+
+def _feeder_start(env, name):
+    d = feeder_dir(env, name)
+    mode = feeder_mode(env)
+    if mode == "systemd":
+        _feeder_write_unit(env, name)
+        r = run(["systemctl", "restart", feeder_unit(name)], timeout=60)
+        if r.returncode != 0:
+            raise CliError(EXIT_FAIL,
+                           f"feeder {name} systemd 启动失败: {(r.stderr or '').strip()}",
+                           feeder_status_data(env, name))
+        for _ in range(25):
+            if feeder_status_data(env, name)["active"]:
+                return mode
+            time.sleep(0.2)
+        raise CliError(EXIT_FAIL, f"feeder {name} 启动后未 active（查 journalctl -u {feeder_unit(name)}）",
+                       feeder_status_data(env, name))
+    # 进程模式：停旧起新，pidfile + 日志
+    _feeder_stop_process(env, name)
+    logf = open(d / "feeder.log", "ab")
+    try:
+        proc = subprocess.Popen([str(env.bin), "run", "-c", str(d / "config.json")],
+                                stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
+                                start_new_session=True)
+    finally:
+        logf.close()
+    (d / "pid").write_text(str(proc.pid), encoding="utf-8")
+    time.sleep(0.5)
+    if proc.poll() is not None:
+        tail = ""
+        try:
+            tail = (d / "feeder.log").read_text(errors="replace")[-1000:]
+        except OSError:
+            pass
+        raise CliError(EXIT_FAIL, f"feeder {name} 进程启动即退出 rc={proc.returncode}: {tail}",
+                       feeder_status_data(env, name))
+    return mode
+
+
+def _feeder_stop_process(env, name):
+    d = feeder_dir(env, name)
+    pid = None
+    if (d / "pid").is_file():
+        try:
+            pid = int((d / "pid").read_text().strip())
+        except ValueError:
+            pid = None
+    if _feeder_pid_alive(pid):
+        try:
+            os.kill(int(pid), 15)
+        except OSError:
+            pass
+        for _ in range(25):
+            if not _feeder_pid_alive(pid):
+                break
+            time.sleep(0.2)
+        if _feeder_pid_alive(pid):
+            try:
+                os.kill(int(pid), 9)
+            except OSError:
+                pass
+    (d / "pid").unlink(missing_ok=True)
+
+
+def cmd_feeder(env, args):
+    action = args.feeder_action
+    if action == "ensure":
+        data = feeder_ensure(env, install=not getattr(args, "no_install", False))
+        return Result(EXIT_OK, data,
+                      f"feeder 二进制可用: {data['bin']} version={data['version']}"
+                      + ("（本次新装）" if data["installed"] else ""))
+    if action == "check":
+        data = feeder_check_config(env, args.config)
+        return Result(EXIT_OK, data, f"feeder 配置校验通过: {data['config']}")
+    if action == "run":
+        name = feeder_check_name(args.name)
+        feeder_ensure(env, install=not getattr(args, "no_install", False))
+        chk = feeder_check_config(env, args.config)  # 起前强制 check，失败不落盘不假成功
+        d = feeder_dir(env, name)
+        d.mkdir(parents=True, exist_ok=True)
+        cfg = read_json(Path(args.config))
+        write_json(d / "config.json", cfg, 0o600)
+        mode = feeder_mode(env)
+        write_json(d / "meta.json",
+                   {"name": name, "mode": mode, "source_config": str(Path(args.config)),
+                    "inbound_ports": chk["inbound_ports"], "updated_at": now_iso()}, 0o600)
+        _feeder_start(env, name)
+        data = feeder_status_data(env, name)
+        return Result(EXIT_OK, data, f"feeder {name} 已运行（{data['mode']}，state={data['state']}）")
+    if action == "status":
+        if getattr(args, "name", None):
+            name = feeder_check_name(args.name)
+            if not feeder_dir(env, name).is_dir():
+                raise CliError(EXIT_NOT_FOUND, f"feeder 不存在: {name}（先 feeder run）")
+            data = feeder_status_data(env, name)
+            return Result(EXIT_OK, data,
+                          f"feeder {name} state={data['state']} mode={data['mode']}")
+        base = env.root / "feeder"
+        names = sorted(p.name for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
+        items = [feeder_status_data(env, n) for n in names]
+        return Result(EXIT_OK, {"feeders": items, "count": len(items)},
+                      "\n".join(f"{i['name']}\t{i['state']}\t{i['mode']}" for i in items) or "(无 feeder)")
+    if action in ("stop", "restart"):
+        name = feeder_check_name(args.name)
+        if not feeder_dir(env, name).is_dir():
+            raise CliError(EXIT_NOT_FOUND, f"feeder 不存在: {name}")
+        meta_mode = feeder_status_data(env, name)["mode"]
+        if action == "stop":
+            if meta_mode == "systemd" and shutil.which("systemctl"):
+                run(["systemctl", "stop", feeder_unit(name)], timeout=60)
+            else:
+                _feeder_stop_process(env, name)
+            data = feeder_status_data(env, name)
+            return Result(EXIT_OK, data, f"feeder {name} 已停止（state={data['state']}）")
+        # restart：先 check 现有配置再重启，坏配置不重启假成功
+        feeder_check_config(env, feeder_dir(env, name) / "config.json")
+        _feeder_start(env, name)
+        data = feeder_status_data(env, name)
+        return Result(EXIT_OK, data, f"feeder {name} 已重启（state={data['state']}）")
+    raise CliError(EXIT_USAGE, "feeder 需要子命令 ensure|run|status|stop|restart|check")
+
+
 # ---------------------------------------------------------------- CLI parsing / main
 class Parser(argparse.ArgumentParser):
     def error(self, message):
@@ -2912,6 +3171,27 @@ def build_parser():
     sp.add_argument("watchdog_action", choices=["status", "start", "stop"])
     add_yes_json(sp)
 
+    p = sub.add_parser("feeder", help="转化器托管（供 HY2 等无 WG 出站内核调用）")
+    fsub = p.add_subparsers(dest="feeder_action", metavar="ACTION")
+    sp = fsub.add_parser("ensure", help="确保 sing-box 二进制可用")
+    sp.add_argument("--no-install", action="store_true", help="缺失只报错不自动安装")
+    add_yes_json(sp)
+    sp = fsub.add_parser("run", help="以调用方配置起独立 feeder（起前强制 check）")
+    sp.add_argument("--config", required=True, help="调用方生成的 feeder 配置文件")
+    sp.add_argument("--name", required=True, help="调用方标识，如 hy2")
+    sp.add_argument("--no-install", action="store_true")
+    add_yes_json(sp)
+    sp = fsub.add_parser("check", help="只校验 feeder 配置")
+    sp.add_argument("--config", required=True)
+    add_yes_json(sp)
+    sp = fsub.add_parser("status", help="feeder 状态（不带 --name 列全部）")
+    sp.add_argument("--name")
+    add_yes_json(sp)
+    for _n in ("stop", "restart"):
+        sp = fsub.add_parser(_n, help=f"feeder {_n}")
+        sp.add_argument("--name", required=True)
+        add_yes_json(sp)
+
     p = sub.add_parser("uninstall", help="停服务删 unit 并吊销 provider=sing-box 公共分享"
                                          "（需 --force；--purge 删 SB_ROOT 需 --yes）")
     p.add_argument("--force", action="store_true")
@@ -2976,6 +3256,10 @@ def dispatch(env, args):
         if not args.warp_action:
             raise CliError(EXIT_USAGE, "warp 需要子命令 status|ensure|mark|domain|menu 等")
         return cmd_warp(env, args)
+    if cmd == "feeder":
+        if not args.feeder_action:
+            raise CliError(EXIT_USAGE, "feeder 需要子命令 ensure|run|status|stop|restart|check")
+        return cmd_feeder(env, args)
     if cmd == "uninstall":
         return cmd_uninstall(env, args)
     raise CliError(EXIT_USAGE, "缺子命令（--help 查看用法）")

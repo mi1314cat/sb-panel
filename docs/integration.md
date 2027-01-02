@@ -83,3 +83,24 @@ Nginx 前置默认不静默修改：非交互需显式 `SB_CDN_NGINX_YES=1`。
 `client.sh test [tag]`（delay API）、`client.sh uninstall --yes`。
 订阅分发 TUN 模板分平台：`sub_server.py --platform android|desktop`
 （默认 desktop，不写 Android 专属字段）。
+
+## feeder 转化器托管（供其他内核项目调用）
+
+无 WireGuard 出站的内核（如 HY2）把流量经本地 sing-box 转化器送出：
+配置内容由调用方生成，SB 项目负责二进制、校验与进程托管，字段随官方
+内核更新由 SB 项目维护。调用方不打包 sing-box 二进制：已有 SB 项目直接
+调接口，没有则从本仓 GitHub 一键非交互安装后调接口。
+
+```
+sbcli --json feeder ensure [--no-install]        # 确保二进制可用，回 bin+version
+sbcli --json feeder check --config <file>        # 只校验（sing-box check -c）
+sbcli --json feeder run --config <file> --name hy2  # 起独立 feeder，起前强制 check
+sbcli --json feeder status [--name hy2]          # 状态（不带 name 列全部）
+sbcli --json feeder restart --name hy2
+sbcli --json feeder stop --name hy2
+```
+
+每调用方一份：`$SB_ROOT/feeder/<name>/`（config 副本 0600），systemd
+单元 `sb-feeder-<name>`；无 systemd 时进程模式（`SB_FEEDER_MODE` 可强制）。
+只动自己那份，不碰 SB 节点服务；多调用方同机互不影响。check 失败退出 3
+不落盘不假成功，二进制缺失退出 4。

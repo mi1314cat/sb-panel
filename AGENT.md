@@ -28,6 +28,6 @@ bash <(curl -Ls https://raw.githubusercontent.com/mi1314cat/sb-panel/main/instal
 
 ## 安全边界
 
-- 不做多用户/二维码订阅。WARP 为可选增强：只调用 warp-core CLI/JSON（`sbcli warp status|ensure|mark|domain|fail-open|auto-install|cleanup|uninstall-check|watchdog|menu`，菜单网络管理 5），没装建节点正常、启用自动装可关、每内核独立账号、fail-open watchdog 探活切换、落地故障切 WARP 不支持明确报错。
+- 不做多用户/二维码订阅。WARP 为可选增强：只调用 warp-core CLI/JSON（`sbcli warp status|ensure|mark|domain|fail-open|auto-install|cleanup|uninstall-check|watchdog|menu`，菜单网络管理 5），没装建节点正常、启用自动装可关、每内核独立账号、fail-open watchdog 探活切换、落地故障切 WARP 不支持明确报错。feeder 转化器托管接口 `sbcli feeder ensure|run|status|stop|restart|check` 供 HY2 等无 WG 出站内核调用：配置调用方生成，SB 负责二进制/check/独立单元托管，调用方从本仓拉取安装后调接口、不内嵌二进制。
 - 非交互默认不改 Nginx；CDN 插入须显式确认。
 - 改网络前武装回滚、保 SSH；仓库不含密钥与服务器信息。
